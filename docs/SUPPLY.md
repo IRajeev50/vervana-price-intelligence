@@ -11,7 +11,7 @@ builds the seam for the two the platform is waiting on.
 | Feed | Signal emitted | Source |
 |---|---|---|
 | Sentinel-2 NDVI (Copernicus Data Space, free tier) | `ndvi_anomaly` | satellite estimate, current window vs year-ago baseline |
-| EOS-06 NDVI (ISRO Bhoonidhi, own login) | `ndvi_anomaly_ocm3` | cross-check on Sentinel-2; stored and shown, **not scored** |
+| AWiFS NDVI (ISRO Bhoonidhi, own login) | `ndvi_anomaly_awifs` | cross-check on Sentinel-2; stored and shown, **not scored** |
 | IMD district rainfall | `rainfall_deficit_pct` | IMD rainfall pages / CRIS district tables |
 
 **Partner-gated (SCAFFOLD - access requested, NOT granted):**
@@ -75,21 +75,22 @@ Endpoints default to the current CDSE values (`VERVANA_CDS_TOKEN_URL`,
 `VERVANA_CDS_STATISTICS_URL` overridable). Auth:
 https://documentation.dataspace.copernicus.eu/APIs/SentinelHub/Overview/Authentication.html
 
-**EOS-06 crop greenness (ISRO Bhoonidhi):** register at
-https://bhoonidhi.nrsc.gov.in/bhoonidhi/login.html and email
-bhoonidhi@nrsc.gov.in to have API access enabled, then:
+**AWiFS crop greenness (ISRO Bhoonidhi):** register at
+https://bhoonidhi.nrsc.gov.in/bhoonidhi/login.html, activate the account, then:
 
 ```
 VERVANA_BHOONIDHI_USER_ID=...
 VERVANA_BHOONIDHI_PASSWORD=...
-uv run vervana supply bhoonidhi-ndvi            # latest 8-day composite vs a year ago
-uv run vervana supply bhoonidhi-ndvi --zone nashik-onion
+uv run vervana supply bhoonidhi-ndvi --zone nashik-onion   # change vs a year ago
+uv run vervana supply bhoonidhi-ndvi --all                 # every zone: many GB
 ```
 
-Run it locally: it downloads two all-India images and deletes them afterwards.
+Run it locally: the reading is the median change over up to five pairs of scenes (same
+satellite and track, a year apart), so one zone downloads about 3 GB, deleted as it
+goes. Fewer than three clear pairs is reported missing. The product has no cloud layer, so cloud is
+screened by brightness with our own limits; thin haze can still lower a reading.
 The licence allows derived products but not hosting the images online, and requires
-credit to the National Remote Sensing Centre, ISRO. Built from the published
-specification; the first live run is still to be verified. Design:
+credit to the National Remote Sensing Centre, ISRO. Design:
 [docs/superpowers/specs/2026-12-19-bhoonidhi-ndvi-design.md](superpowers/specs/2026-12-19-bhoonidhi-ndvi-design.md)
 
 **IMD district rainfall:** export a CSV from the IMD rainfall pages

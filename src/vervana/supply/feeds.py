@@ -43,15 +43,15 @@ def collect_feed_status(settings: Settings | None = None) -> list[FeedStatus]:
     bhoonidhi_ok = bool(settings.bhoonidhi_user_id and settings.bhoonidhi_password)
     bhoonidhi = FeedStatus(
         name="bhoonidhi-ndvi",
-        title="EOS-06 crop greenness (ISRO Bhoonidhi)",
+        title="AWiFS crop greenness (ISRO Bhoonidhi)",
         layer="fallback",
         configured=bhoonidhi_ok,
         state=("configured" if bhoonidhi_ok else "not configured - Bhoonidhi login needed"),
-        emits="ndvi_anomaly_ocm3 (cross-check only, not scored)",
+        emits="ndvi_anomaly_awifs (cross-check only, not scored)",
         hint=(
-            "run: uv run vervana supply bhoonidhi-ndvi"
+            "run: uv run vervana supply bhoonidhi-ndvi --zone <id>"
             if bhoonidhi_ok
-            else "register at bhoonidhi.nrsc.gov.in, ask NRSC for API access, set "
+            else "register at bhoonidhi.nrsc.gov.in and set "
             "VERVANA_BHOONIDHI_USER_ID / VERVANA_BHOONIDHI_PASSWORD"
         ),
         docs_url="https://bhoonidhi.nrsc.gov.in/bhoonidhi-api/",
@@ -91,7 +91,7 @@ def observed_supply_counts(session: Session) -> dict[str, int]:
             ContextSignal.signal_type.in_(
                 [
                     "ndvi_anomaly",
-                    "ndvi_anomaly_ocm3",
+                    "ndvi_anomaly_awifs",
                     "rainfall_deficit_pct",
                     "acreage_change_pct",
                     "sowing_progress_pct",

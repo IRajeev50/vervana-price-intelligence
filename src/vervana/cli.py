@@ -787,10 +787,15 @@ def supply_ndvi(
 
 @supply_app.command("bhoonidhi-ndvi")
 def supply_bhoonidhi_ndvi(
-    zone: str = typer.Option("", help="Limit to one zone id (default: all zones)."),
-    days: int = typer.Option(45, help="How far back to look for the latest composite."),
+    zone: str = typer.Option("", help="One zone id, e.g. nashik-onion."),
+    all_zones: bool = typer.Option(False, "--all", help="Every watch zone (many GB)."),
+    days: int = typer.Option(45, help="How far back to look for scenes."),
 ) -> None:
-    """Fetch ISRO EOS-06 crop greenness for the watch zones (cross-check, not scored)."""
+    """Crop greenness from ISRO AWiFS scenes (cross-check, not scored).
+
+    The reading is the median change over up to five pairs of scenes, so one zone
+    downloads about 3 GB (~330 MB a scene, deleted after reading).
+    """
     import httpx
 
     from vervana.connectors.bhoonidhi import BhoonidhiNdviConnector
@@ -798,6 +803,9 @@ def supply_bhoonidhi_ndvi(
     from vervana.supply.zones import load_zones
     from vervana.time import now_utc
 
+    if bool(zone) == all_zones:
+        typer.echo("choose one: --zone <id>, or --all for every zone (many GB)", err=True)
+        raise typer.Exit(code=1)
     zones = load_zones()
     if zone:
         zones = [z for z in zones if z.zone == zone]
@@ -811,12 +819,19 @@ def supply_bhoonidhi_ndvi(
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from None
     for r in records:
-        if r["current_mean"] is None or r["baseline_mean"] is None:
-            typer.echo(f"  {r['zone']}: missing (cloud, or outside the image)")
+        for p in r["pairs"]:
+            typer.echo(
+                f"    track {p['path']}: {p['current_mean']:.3f} on {p['on_date']} vs "
+                f"{p['baseline_mean']:.3f} on {p['baseline_date']} = {p['change']:+.3f}"
+            )
+        if r["unavailable"]:
+            typer.echo(f"    {r['unavailable']} scene(s) listed but could not be downloaded")
+        if r["anomaly"] is None:
+            typer.echo(f"  {r['zone']}: missing (only {len(r['pairs'])} clear matched pairs)")
         else:
             typer.echo(
-                f"  {r['zone']}: {r['current_mean']:.3f} on {r['on_date']} vs "
-                f"{r['baseline_mean']:.3f} on {r['baseline_date']}"
+                f"  {r['zone']}: {r['anomaly']:+.3f} vs a year ago "
+                f"(median of {len(r['pairs'])} pairs)"
             )
     with session_scope() as session:
         run, result = conn.ingest_with_run(session, records, mode="api")

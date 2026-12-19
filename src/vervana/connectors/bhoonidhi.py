@@ -1,23 +1,20 @@
-"""Bhoonidhi (ISRO/NRSC) crop-greenness feed: EOS-06 OCM-3 8-day NDVI composites.
+"""Bhoonidhi (ISRO/NRSC) crop-greenness feed: ResourceSat-2/2A AWiFS scenes.
 
 API: https://bhoonidhi.nrsc.gov.in/bhoonidhi-api/ - needs a registered Bhoonidhi
-login with API access. Unlike the Copernicus feed there is no statistics endpoint,
-so the national composite is downloaded and averaged here.
+login. There is no statistics endpoint, so whole scenes (~330 MB) are downloaded
+and averaged here.
 
 - no credentials, no request; nothing is simulated
-- images live in a temporary folder and are deleted: the licence permits derived
-  products and excludes internet hosting of the originals
+- scenes live in a temporary folder, one at a time, and are deleted: the licence
+  permits derived products and excludes internet hosting of the originals
 - rows are a cross-check on Sentinel-2 and are not scored by the chain
-- request shapes follow the published specification and have NOT yet been run
-  against a live account
 """
 
 from __future__ import annotations
 
-import shutil
+import statistics
 import tempfile
 import time
-import zipfile
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -28,14 +25,34 @@ from sqlalchemy.orm import Session
 from vervana.config import Settings, get_settings
 from vervana.connectors.base import Connector, IngestResult
 from vervana.models.context import ContextSignal
+from vervana.supply.awifs import (
+    AWIFS_SIGNAL_KIND,
+    AWIFS_SOURCE,
+    AWIFS_SOURCE_URL,
+    Box,
+    pair_ndvi,
+    read_boxes,
+)
 from vervana.supply.ndvi import anomaly_value
-from vervana.supply.ocm3 import OCM3_SIGNAL_KIND, OCM3_SOURCE, OCM3_SOURCE_URL, load_raster
 from vervana.supply.zones import SupplyZone
 
-COLLECTION = "EOS-06_OCM-LAC_NDVI_8day_360m"
+COLLECTIONS = ("ResourceSat-2_AWIFS_BOA", "ResourceSat-2A_AWIFS_BOA")
 
-#: How far from the same date last year the baseline composite may be.
-BASELINE_TOLERANCE_DAYS = 8
+#: How far from the same date last year the baseline scene may be.
+BASELINE_TOLERANCE_DAYS = 16
+
+#: The reading is the median of this many year-on-year pairs, and is missing below the
+#: minimum. Checked over Nashik on 2026-12-19: single pairs ranged from -0.12 to -0.01
+#: where MODIS showed about -0.045, so one pair is not evidence of anything.
+TARGET_PAIRS = 5
+MIN_PAIRS = 3
+
+#: Pairs tried per zone before giving up on cloud (up to two ~330 MB scenes each).
+MAX_PAIRS_TRIED = 8
+
+#: NRSC allows 5 downloads a minute and answers 429 beyond that.
+MAX_RATE_LIMIT_WAITS = 5
+_sleep = time.sleep
 
 #: Refresh the (20-minute) access token this long before it expires.
 TOKEN_MARGIN_SECONDS = 60
@@ -47,6 +64,22 @@ def _item_date(item: dict) -> date:
     if not stamp:
         raise RuntimeError(f"Bhoonidhi item {item.get('id')} carries no date")
     return date.fromisoformat(str(stamp)[:10])
+
+
+def _track(item: dict) -> tuple[str, str]:
+    """Satellite and path: scenes sharing both see the ground from the same angle."""
+    return item["collection"], str((item.get("properties") or {}).get("Path"))
+
+
+def _off_centre(item: dict, zone: SupplyZone) -> float:
+    box = item.get("bbox")
+    if not box:
+        return 0.0
+    return abs((box[0] + box[2]) / 2 - zone.lon) + abs((box[1] + box[3]) / 2 - zone.lat)
+
+
+class SceneUnavailable(Exception):
+    """Listed as downloadable, but the server does not hand it over."""
 
 
 class BhoonidhiClient:
@@ -92,49 +125,68 @@ class BhoonidhiClient:
             self._token(grant_type="refresh_token", refresh_token=self._refresh)
         return {"Authorization": f"Bearer {self._access}"}
 
-    def search(self, date_from: date, date_to: date) -> list[dict]:
-        """Directly downloadable composites in a date range."""
+    def search(self, zone: SupplyZone, date_from: date, date_to: date) -> list[dict]:
+        """Directly downloadable scenes covering a zone's centre in a date range."""
         resp = self._http.post(
             "/data/search",
             headers=self._auth(),
             json={
-                "collections": [COLLECTION],
+                "collections": list(COLLECTIONS),
+                "intersects": {"type": "Point", "coordinates": [zone.lon, zone.lat]},
                 "datetime": f"{date_from.isoformat()}T00:00:00Z/{date_to.isoformat()}T23:59:59Z",
                 "filter": {"op": "eq", "args": [{"property": "Online"}, "Y"]},
                 "filter-lang": "cql2-json",
-                "limit": 100,
+                "limit": 500,
             },
         )
+        if resp.status_code == 404 and "NO RESULTS" in resp.text:
+            return []  # the API answers an empty search with a 404
         resp.raise_for_status()
         return resp.json().get("features", [])
 
-    def download(self, item_id: str, folder: Path) -> Path:
-        """Download one product and return the path of its GeoTIFF."""
-        raw = folder / "product"
-        with self._http.stream(
-            "GET",
-            "/download",
-            headers=self._auth(),
-            params={"id": item_id, "collection": COLLECTION},
-        ) as resp:
-            resp.raise_for_status()
-            with raw.open("wb") as fh:
-                for chunk in resp.iter_bytes():
-                    fh.write(chunk)
-        with raw.open("rb") as fh:
-            magic = fh.read(4)
-        if magic in (b"II*\x00", b"MM\x00*"):
-            return raw
-        if not zipfile.is_zipfile(raw):
-            raise RuntimeError("Bhoonidhi download is neither a GeoTIFF nor a zip archive")
-        with zipfile.ZipFile(raw) as zf:
-            tifs = [n for n in zf.namelist() if n.lower().endswith((".tif", ".tiff"))]
-            if len(tifs) != 1:
-                raise RuntimeError(f"expected one GeoTIFF in the Bhoonidhi archive, found {tifs}")
-            out = folder / "image.tif"  # fixed name: archive paths are never trusted
-            with zf.open(tifs[0]) as src, out.open("wb") as dst:
-                shutil.copyfileobj(src, dst)
-        return out
+    def download(self, item: dict, path: Path) -> None:
+        for _ in range(MAX_RATE_LIMIT_WAITS + 1):
+            with self._http.stream(
+                "GET",
+                "/download",
+                headers=self._auth(),
+                params={"id": item["id"], "collection": item["collection"]},
+            ) as resp:
+                if resp.status_code == 429:
+                    wait = float(resp.headers.get("x-ratelimit-reset", 60)) + 1
+                elif resp.status_code == 404:
+                    raise SceneUnavailable(item["id"])
+                else:
+                    resp.raise_for_status()
+                    with path.open("wb") as fh:
+                        for chunk in resp.iter_bytes():
+                            fh.write(chunk)
+                    return
+            _sleep(wait)
+        raise RuntimeError("Bhoonidhi kept refusing downloads (rate limit); try again later")
+
+
+class _SceneReader:
+    """Scene cut-outs; each scene is downloaded once and read for every zone."""
+
+    def __init__(self, client: BhoonidhiClient, zones: list[SupplyZone]):
+        self._client = client
+        self._zones = zones
+        self._boxes: dict[str, dict[str, Box] | None] = {}
+
+    def box(self, zone: SupplyZone, item: dict) -> Box | None:
+        """The zone's cut-out, or None if the scene cannot be downloaded."""
+        key = item["id"]
+        if key not in self._boxes:
+            with tempfile.TemporaryDirectory(prefix="vervana-bhoonidhi-") as tmp:
+                path = Path(tmp) / "product.zip"
+                try:
+                    self._client.download(item, path)
+                    self._boxes[key] = read_boxes(path, self._zones)
+                except (SceneUnavailable, httpx.TransportError):
+                    self._boxes[key] = None
+        boxes = self._boxes[key]
+        return boxes[zone.zone] if boxes else None
 
 
 class BhoonidhiNdviConnector(Connector):
@@ -158,64 +210,97 @@ class BhoonidhiNdviConnector(Connector):
         settings: Settings | None = None,
         transport: httpx.BaseTransport | None = None,
     ) -> list[dict]:
-        """Zone NDVI means for the latest composite and its year-ago counterpart."""
+        """Per zone: the median year-on-year change over matched pairs of scenes."""
         settings = settings or get_settings()
         if not self.enabled(settings):
             raise RuntimeError(
-                "bhoonidhi-ndvi is not configured: register at bhoonidhi.nrsc.gov.in, ask "
-                "NRSC for API access, and set VERVANA_BHOONIDHI_USER_ID / "
+                "bhoonidhi-ndvi is not configured: register at bhoonidhi.nrsc.gov.in "
+                "and set VERVANA_BHOONIDHI_USER_ID / "
                 "VERVANA_BHOONIDHI_PASSWORD. No request was made."
             )
         with BhoonidhiClient(settings, transport) as client:
-            recent = client.search(as_of - timedelta(days=days), as_of)
-            if not recent:
-                raise RuntimeError(f"no Bhoonidhi NDVI composite in the last {days} days")
-            current = max(recent, key=_item_date)
-            current_date = _item_date(current)
-
-            target = current_date - timedelta(days=365)
-            tolerance = timedelta(days=BASELINE_TOLERANCE_DAYS)
-            past = client.search(target - tolerance, target + tolerance)
-            if not past:
-                raise RuntimeError(f"no year-ago Bhoonidhi composite near {target}")
-            baseline = min(past, key=lambda i: abs(_item_date(i) - target))
-
-            current_means = self._zone_means(client, current["id"], zones)
-            baseline_means = self._zone_means(client, baseline["id"], zones)
-        return [
-            {
-                "zone": z.zone,
-                "district": z.district,
-                "state": z.state,
-                "on_date": current_date.isoformat(),
-                "baseline_date": _item_date(baseline).isoformat(),
-                "current_mean": now,
-                "baseline_mean": then,
-            }
-            for z, now, then in zip(zones, current_means, baseline_means, strict=True)
-        ]
+            reader = _SceneReader(client, zones)
+            return [self._zone_record(client, reader, z, as_of, days) for z in zones]
 
     @staticmethod
-    def _zone_means(
-        client: BhoonidhiClient, item_id: str, zones: list[SupplyZone]
-    ) -> list[float | None]:
-        with tempfile.TemporaryDirectory(prefix="vervana-bhoonidhi-") as tmp:
-            raster = load_raster(client.download(item_id, Path(tmp)))
-            return [raster.box_mean(z.lat, z.lon)[0] for z in zones]
+    def _zone_record(
+        client: BhoonidhiClient, reader: _SceneReader, zone: SupplyZone, as_of: date, days: int
+    ) -> dict:
+        year = timedelta(days=365)
+        slack = timedelta(days=BASELINE_TOLERANCE_DAYS)
+        first = as_of - timedelta(days=days)
+        recent = client.search(zone, first, as_of)
+        past = client.search(zone, first - year - slack, as_of - year + slack) if recent else []
+
+        # One scene per satellite, track and day: the best centred of its overlapping parts.
+        scenes: dict[tuple, dict] = {}
+        for item in sorted(recent, key=lambda i: _off_centre(i, zone)):
+            scenes.setdefault((_item_date(item), *_track(item)), item)
+
+        pairs: list[dict] = []
+        tried = unavailable = 0
+        for item in sorted(scenes.values(), key=_item_date, reverse=True):
+            if len(pairs) == TARGET_PAIRS or tried == MAX_PAIRS_TRIED:
+                break
+            on_date = _item_date(item)
+            target = on_date - year
+            matches = [
+                p
+                for p in past
+                if _track(p) == _track(item) and abs(_item_date(p) - target) <= slack
+            ]
+            if not matches:
+                continue
+            match = min(matches, key=lambda p: (abs(_item_date(p) - target), _off_centre(p, zone)))
+            # Last year first: older scenes are the ones that turn out to be missing,
+            # and a cloudy one makes this year's download pointless.
+            then = reader.box(zone, match)
+            if then is None:
+                unavailable += 1
+                continue
+            tried += 1
+            if pair_ndvi(then, then) is None:
+                continue
+            now = reader.box(zone, item)
+            if now is None:
+                unavailable += 1
+                continue
+            means = pair_ndvi(now, then)
+            if means is None:
+                continue
+            pairs.append(
+                {
+                    "path": _track(item)[1],
+                    "on_date": on_date.isoformat(),
+                    "baseline_date": _item_date(match).isoformat(),
+                    "current_mean": means[0],
+                    "baseline_mean": means[1],
+                    "change": anomaly_value(*means),
+                }
+            )
+        enough = len(pairs) >= MIN_PAIRS
+        return {
+            "zone": zone.zone,
+            "district": zone.district,
+            "on_date": pairs[0]["on_date"] if pairs else None,
+            "anomaly": statistics.median(p["change"] for p in pairs) if enough else None,
+            "pairs": pairs,
+            "unavailable": unavailable,
+        }
 
     # -- ingest (offline-testable) -------------------------------------------
     def ingest(self, session: Session, records: list[dict], *, mode: str = "api") -> IngestResult:
-        """Zone records -> one ndvi_anomaly_ocm3 row per district and composite."""
+        """Zone records -> one ndvi_anomaly_awifs row per district and date."""
         result = IngestResult(rows_in=len(records))
         for rec in records:
-            current, baseline = rec["current_mean"], rec["baseline_mean"]
-            if current is None or baseline is None:
-                result.reject("too_cloudy_or_outside_image", rec)
+            if rec["anomaly"] is None:
+                result.reject("too_few_clear_pairs", rec)
                 continue
+            changes = [p["change"] for p in rec["pairs"]]
             on_date = date.fromisoformat(rec["on_date"])
             already = session.scalar(
                 select(ContextSignal.id).where(
-                    ContextSignal.signal_type == OCM3_SIGNAL_KIND,
+                    ContextSignal.signal_type == AWIFS_SIGNAL_KIND,
                     ContextSignal.region == rec["district"],
                     ContextSignal.on_date == on_date,
                 )
@@ -225,16 +310,16 @@ class BhoonidhiNdviConnector(Connector):
                 continue
             session.add(
                 ContextSignal(
-                    signal_type=OCM3_SIGNAL_KIND,
+                    signal_type=AWIFS_SIGNAL_KIND,
                     region=rec["district"],
                     on_date=on_date,
-                    value_numeric=anomaly_value(current, baseline),
+                    value_numeric=rec["anomaly"],
                     value_text=(
-                        f"zone {rec['zone']}: {current:.3f} vs "
-                        f"{baseline:.3f} on {rec['baseline_date']}"
+                        f"zone {rec['zone']}: median of {len(changes)} matched pairs "
+                        f"({min(changes):+.3f} to {max(changes):+.3f}) vs a year earlier"
                     ),
-                    source=OCM3_SOURCE,
-                    source_url=OCM3_SOURCE_URL,
+                    source=AWIFS_SOURCE,
+                    source_url=AWIFS_SOURCE_URL,
                 )
             )
             session.flush()

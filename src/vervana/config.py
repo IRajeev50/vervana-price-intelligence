@@ -97,8 +97,7 @@ class Settings(BaseSettings):
         "https://identity.dataspace.copernicus.eu/auth/realms/CDSE/protocol/openid-connect/token"
     )
     cds_statistics_url: str = "https://sh.dataspace.copernicus.eu/api/v1/statistics"
-    # Bhoonidhi (ISRO/NRSC) EOS-06 NDVI: the user's own registered login, with API
-    # access enabled by NRSC (bhoonidhi@nrsc.gov.in).
+    # Bhoonidhi (ISRO/NRSC) AWiFS crop greenness: the user's own registered login.
     bhoonidhi_user_id: str | None = None
     bhoonidhi_password: str | None = None
     bhoonidhi_api_url: str = "https://bhoonidhi-api.nrsc.gov.in"
