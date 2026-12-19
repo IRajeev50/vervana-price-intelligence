@@ -8,8 +8,13 @@ import pytest
 from sqlalchemy import StaticPool, create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
+from vervana.config import Settings
 from vervana.db.base import Base
 from vervana.models import Commodity, Market  # noqa: F401 - register tables
+
+# Never read the developer's .env: results must not depend on it, and no test may
+# reach real credentials or a real database. Tests set what they need explicitly.
+Settings.model_config["env_file"] = None
 
 
 @pytest.fixture

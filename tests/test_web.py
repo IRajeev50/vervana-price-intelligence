@@ -51,7 +51,7 @@ def test_prices_has_rows_and_evidence_links(client):
 def test_evidence_shows_provenance(client):
     r = client.get("/evidence/1")
     assert r.status_code == 200
-    assert "api.data.gov.in" in r.text  # the real source URL
+    assert "https://api.agmarknet.gov.in/" in r.text  # the real source URL
     assert "Raw source record" in r.text
 
 
@@ -65,7 +65,7 @@ def test_api_observation_traces(client):
     r = client.get("/api/observations/1")
     assert r.status_code == 200
     body = r.json()
-    assert body["source_url"].startswith("https://api.data.gov.in/")
+    assert body["source_url"].startswith("https://api.agmarknet.gov.in/")
     assert body["unit_raw"] == "Quintal"
 
 
