@@ -34,7 +34,8 @@ NDVI_RECORDS = [
 RAINFALL_CSV = (
     "district,state,date,dep_pct\n"
     "Nashik,Maharashtra,2026-09-13,45\n"
-    ",,,\n"
+    ",Maharashtra,2026-09-13,30\n"  # no district: rejected and counted
+    ",,,\n"  # blank spreadsheet line: dropped before ingest
 )
 
 
@@ -100,7 +101,7 @@ def test_ndvi_endpoint_ingests_signals(client, monkeypatch):
     assert len(rows) == 1
     assert rows[0].region == "Nashik"
     assert rows[0].on_date.isoformat() == "2026-09-13"
-    assert abs(rows[0].value_numeric - 0.07) < 1e-6  # 0.62 - 0.55
+    assert abs(float(rows[0].value_numeric) - 0.07) < 1e-6  # 0.62 - 0.55
 
 
 def test_rainfall_requires_key(client):
@@ -117,7 +118,7 @@ def test_rainfall_endpoint_imports_csv_body(client):
     body = r.json()
     assert body["rows_in"] == 2
     assert body["accepted"] == 1
-    assert body["rejected"] == 1  # blank row: missing district/date
+    assert body["rejected"] == 1  # missing district
     rows = _signals("rainfall_deficit_pct")
     assert len(rows) == 1
     assert rows[0].region == "Nashik"

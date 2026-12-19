@@ -51,13 +51,13 @@ def test_ingest_video_quotes(seeded: Session):
     records = [
         _row("Onion", "Delhi Fruit Market (Azadpur Mandi)", 40, 50),
         _row("Potato", "The Solanki Vlog (Keshopur Mandi)", 1415, None, "possible merged digits"),
-        _row("Vegetables (all)", "Delhi Fruit Market (Azadpur Mandi)", 10, 20),  # unresolved
+        _row("Vegetables (all)", "Delhi Fruit Market (Azadpur Mandi)", 10, 20),  # generic bucket
         _row("Tomato", "Delhi Fruit Market (Azadpur Mandi)", None, None),  # no price
         _row("Onion", "Delhi Fruit Market (Azadpur Mandi)", 800, 112000),  # implausible
     ]
     result = TranscriptConnector().ingest(seeded, records, mode="test")
     assert result.accepted == 3  # onion, potato, implausible-but-stored
-    assert any("unresolved_commodity" in r for r in result.reason_counts)
+    assert any("generic_bucket_label" in r for r in result.reason_counts)
     assert any("no_price" in r for r in result.reason_counts)
 
     obs = seeded.scalars(
