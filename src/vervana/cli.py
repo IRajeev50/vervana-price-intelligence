@@ -785,6 +785,49 @@ def supply_ndvi(
             typer.echo(f"  rejected [{count}]: {reason}")
 
 
+@supply_app.command("bhoonidhi-ndvi")
+def supply_bhoonidhi_ndvi(
+    zone: str = typer.Option("", help="Limit to one zone id (default: all zones)."),
+    days: int = typer.Option(45, help="How far back to look for the latest composite."),
+) -> None:
+    """Fetch ISRO EOS-06 crop greenness for the watch zones (cross-check, not scored)."""
+    import httpx
+
+    from vervana.connectors.bhoonidhi import BhoonidhiNdviConnector
+    from vervana.db.engine import session_scope
+    from vervana.supply.zones import load_zones
+    from vervana.time import now_utc
+
+    zones = load_zones()
+    if zone:
+        zones = [z for z in zones if z.zone == zone]
+        if not zones:
+            typer.echo(f"unknown zone '{zone}' - see data/config/supply_zones.csv", err=True)
+            raise typer.Exit(code=1)
+    conn = BhoonidhiNdviConnector()
+    try:
+        records = conn.fetch_raw(zones=zones, as_of=now_utc().date(), days=days)
+    except (RuntimeError, ValueError, httpx.HTTPError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from None
+    for r in records:
+        if r["current_mean"] is None or r["baseline_mean"] is None:
+            typer.echo(f"  {r['zone']}: missing (cloud, or outside the image)")
+        else:
+            typer.echo(
+                f"  {r['zone']}: {r['current_mean']:.3f} on {r['on_date']} vs "
+                f"{r['baseline_mean']:.3f} on {r['baseline_date']}"
+            )
+    with session_scope() as session:
+        run, result = conn.ingest_with_run(session, records, mode="api")
+        typer.echo(
+            f"ingest_run#{run.id}: rows_in={result.rows_in} "
+            f"accepted={result.accepted} rejected={result.rejected}"
+        )
+    for reason, count in sorted(result.reason_counts.items(), key=lambda kv: -kv[1]):
+        typer.echo(f"  rejected [{count}]: {reason}")
+
+
 @supply_app.command("rainfall-fetch")
 def supply_rainfall_fetch(
     zone: str = typer.Option("", help="Limit to one zone id (default: all zones)."),

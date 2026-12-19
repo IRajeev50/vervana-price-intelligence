@@ -41,6 +41,8 @@ SIGNAL_KINDS: dict[str, str] = {
     "acreage_change_pct": "% change in sown area vs last year",
     "rainfall_deficit_pct": "% rainfall vs long-period average (negative = deficit)",
     "ndvi_anomaly": "vegetation-index anomaly vs season normal (-1..1)",
+    # Cross-check on ndvi_anomaly from a second sensor; deliberately in no chain step.
+    "ndvi_anomaly_ocm3": "vegetation-index anomaly vs year-ago, EOS-06 (-1..1, not scored)",
     "reservoir_pct": "reservoir storage as % of capacity",
     "pest_outbreak": "pest/disease report (text severity)",
     "arrivals_change_pct": "% change in mandi arrivals vs season normal",
