@@ -9,6 +9,7 @@ __pycache__/
 *.db
 data/raw/
 data/coverage_probe.csv
+/imd_rainfall_watch_zones.csv
 /qcomm_fv_prices.csv
 logs/
 .venv/
