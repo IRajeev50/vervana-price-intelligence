@@ -102,3 +102,35 @@ def observed_supply_counts(session: Session) -> dict[str, int]:
         .group_by(ContextSignal.signal_type)
     ).all()
     return {kind: n for kind, n in rows}
+
+
+def latest_awifs_readings(session: Session) -> list[dict]:
+    """The newest AWiFS reading per district, by name (display only)."""
+    from vervana.supply.awifs import AWIFS_SIGNAL_KIND, MIN_CLEAR_CHANGE
+
+    latest: dict[str, ContextSignal] = {}
+    for row in session.scalars(
+        select(ContextSignal)
+        .where(ContextSignal.signal_type == AWIFS_SIGNAL_KIND)
+        .order_by(ContextSignal.on_date.desc(), ContextSignal.id.desc())
+    ):
+        if row.value_numeric is not None:
+            latest.setdefault(row.region, row)
+    out = []
+    for district, row in sorted(latest.items()):
+        change = float(row.value_numeric)
+        if abs(change) < MIN_CLEAR_CHANGE:
+            verdict = "no clear change"
+        else:
+            verdict = "greener" if change > 0 else "less green"
+        out.append(
+            {
+                "district": district,
+                "change": f"{change:+.3f}",
+                "verdict": verdict,
+                "on_date": row.on_date.isoformat(),
+                "basis": row.value_text or "",
+                "source": row.source,
+            }
+        )
+    return out

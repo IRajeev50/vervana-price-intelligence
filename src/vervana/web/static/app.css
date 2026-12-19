@@ -387,6 +387,22 @@ table.data tbody tr:hover td { background: #f8faf7; }
 table.data td.num { text-align: right; white-space: nowrap; }
 table.data th.num { text-align: right; }
 table.data .cell-strong { font-weight: 650; }
+/* Feed status: always fits its container; long setting names may break. */
+table.data--feeds { table-layout: fixed; min-width: 0; }
+table.data--feeds td { overflow-wrap: anywhere; }
+table.data--feeds th:nth-child(1) { width: 25%; }
+table.data--feeds th:nth-child(2) { width: 24%; }
+table.data--feeds th:nth-child(3) { width: 25%; }
+table.data--feeds th:nth-child(4) { width: 26%; }
+.feed-status { display: flex; flex-wrap: wrap; gap: 5px; }
+@media (max-width: 720px) {
+  table.data--feeds thead { display: none; }
+  table.data--feeds, table.data--feeds tbody, table.data--feeds tr, table.data--feeds td { display: block; }
+  table.data--feeds tr { padding: 10px 0; border-bottom: 1px solid var(--line); }
+  table.data--feeds tr:last-child { border-bottom: none; }
+  table.data--feeds td { border-bottom: none; padding: 3px 14px; }
+  table.data--feeds td[data-label]::before { content: attr(data-label) ": "; font-weight: 650; }
+}
 table.data .cell-muted { color: var(--muted); font-size: 12.5px; }
 
 /* --- Filter bar -------------------------------------------------------------- */
