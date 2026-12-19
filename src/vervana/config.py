@@ -97,6 +97,10 @@ class Settings(BaseSettings):
         "https://identity.dataspace.copernicus.eu/auth/realms/CDSE/protocol/openid-connect/token"
     )
     cds_statistics_url: str = "https://sh.dataspace.copernicus.eu/api/v1/statistics"
+    # Bhoonidhi (ISRO/NRSC) AWiFS crop greenness: the user's own registered login.
+    bhoonidhi_user_id: str | None = None
+    bhoonidhi_password: str | None = None
+    bhoonidhi_api_url: str = "https://bhoonidhi-api.nrsc.gov.in"
     # IMD district rainfall: optional machine-readable CSV endpoint. The public
     # bulletin is a PDF; without this, use `vervana supply rainfall-import`.
     imd_district_rainfall_url: str | None = None

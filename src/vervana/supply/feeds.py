@@ -40,6 +40,22 @@ def collect_feed_status(settings: Settings | None = None) -> list[FeedStatus]:
         ),
         docs_url="https://documentation.dataspace.copernicus.eu/APIs/SentinelHub.html",
     )
+    bhoonidhi_ok = bool(settings.bhoonidhi_user_id and settings.bhoonidhi_password)
+    bhoonidhi = FeedStatus(
+        name="bhoonidhi-ndvi",
+        title="AWiFS crop greenness (ISRO Bhoonidhi)",
+        layer="fallback",
+        configured=bhoonidhi_ok,
+        state=("configured" if bhoonidhi_ok else "not configured - Bhoonidhi login needed"),
+        emits="ndvi_anomaly_awifs (cross-check only, not scored)",
+        hint=(
+            "run: uv run vervana supply bhoonidhi-ndvi --zone <id>"
+            if bhoonidhi_ok
+            else "register at bhoonidhi.nrsc.gov.in and set "
+            "VERVANA_BHOONIDHI_USER_ID / VERVANA_BHOONIDHI_PASSWORD"
+        ),
+        docs_url="https://bhoonidhi.nrsc.gov.in/bhoonidhi-api/",
+    )
     imd_ok = bool(settings.imd_district_rainfall_url)
     imd = FeedStatus(
         name="imd-rainfall",
@@ -58,6 +74,7 @@ def collect_feed_status(settings: Settings | None = None) -> list[FeedStatus]:
 
     return [
         sentinel,
+        bhoonidhi,
         imd,
         WeatherNextClient(settings).status(),
         FloodHubClient(settings).status(),
@@ -74,6 +91,7 @@ def observed_supply_counts(session: Session) -> dict[str, int]:
             ContextSignal.signal_type.in_(
                 [
                     "ndvi_anomaly",
+                    "ndvi_anomaly_awifs",
                     "rainfall_deficit_pct",
                     "acreage_change_pct",
                     "sowing_progress_pct",
