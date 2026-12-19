@@ -282,3 +282,12 @@ def test_intelligence_page_shows_feeds_and_scaffold_label(tmp_path, monkeypatch)
     assert "Supply-side feeds" in r.text
     assert "scaffold" in r.text.lower()
     assert "Google ALU" in r.text
+
+
+def test_feed_labels_are_short_and_keep_their_meaning():
+    """Setup instructions in the label pushed the table off the page."""
+    by_name = {f.name: f.short_state for f in collect_feed_status(Settings(_env_file=None))}
+    assert by_name["google-alu"] == "endpoint pending"
+    assert by_name["imd-rainfall"] == "CSV import ready"
+    assert by_name["bhoonidhi-ndvi"] == "not configured"
+    assert all(len(label) <= 20 for label in by_name.values()), by_name

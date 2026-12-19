@@ -10,6 +10,7 @@ pending", never "connected".
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from vervana.config import Settings, get_settings
@@ -31,6 +32,11 @@ class FeedStatus:
     emits: str  # signal kinds it produces
     hint: str  # exact next step to light it up
     docs_url: str | None = None
+
+    @property
+    def short_state(self) -> str:
+        """The state without setup instructions (those are in `hint`), for a narrow label."""
+        return re.split(r" - | \(", self.state.removeprefix("scaffold - "), maxsplit=1)[0]
 
 
 class PartnerFeed:

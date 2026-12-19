@@ -33,6 +33,9 @@ AWIFS_SOURCE_URL = "https://bhoonidhi.nrsc.gov.in/"
 #: the kind would blend two different sensors into one number.
 AWIFS_SIGNAL_KIND = "ndvi_anomaly_awifs"
 
+#: Changes smaller than this are within the feed's error against MODIS (2026-12-19).
+MIN_CLEAR_CHANGE = 0.03
+
 GREEN, RED, NIR = 2, 3, 4
 SCALE = 0.0001
 

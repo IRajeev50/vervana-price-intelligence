@@ -55,21 +55,49 @@
   <h2 id="feeds-h">Supply-side feeds</h2>
   <p class="muted small">Where the production and supply-timing signals come from. The fallback feeds (Sentinel-2 NDVI, IMD rainfall) work today. The Google ALU/AMED connector is a <strong>scaffold</strong>: partner access has been requested but not granted, so it fetches nothing and fakes nothing - it drops in when approval lands.</p>
   <div class="table-wrap">
-  <table class="data">
-    <thead><tr><th>Feed</th><th>Layer</th><th>Status</th><th>Emits</th><th>Next step</th></tr></thead>
+  <table class="data data--feeds">
+    <thead><tr><th>Feed</th><th>Status</th><th>Emits</th><th>Next step</th></tr></thead>
     <tbody>
     {% for f in feeds %}
       <tr>
         <td class="cell-strong">{{ f.title }}</td>
-        <td>{% if f.layer == 'scaffold' %}<span class="pill pill--warn">scaffold</span>{% else %}fallback{% endif %}</td>
-        <td><span class="pill pill--{{ 'observed' if f.configured and f.layer != 'scaffold' else ('warn' if f.layer == 'scaffold' else 'missing') }}">{{ f.state }}</span></td>
-        <td class="cell-muted small">{{ f.emits }}</td>
-        <td class="cell-muted small">{{ f.hint }}</td>
+        <td><div class="feed-status">
+          {% if f.layer == 'scaffold' %}<span class="pill pill--warn">scaffold</span>{% endif %}
+          <span class="pill pill--{{ 'observed' if f.configured and f.layer != 'scaffold' else ('warn' if f.layer == 'scaffold' else 'missing') }}" title="{{ f.state }}">{{ f.short_state }}</span>
+        </div></td>
+        <td class="cell-muted small" data-label="Emits">{{ f.emits }}</td>
+        <td class="cell-muted small" data-label="Next step">{{ f.hint }}</td>
       </tr>
     {% endfor %}
     </tbody>
   </table>
   </div>
+</section>
+
+<section class="section" aria-labelledby="greenness-h">
+  <h2 id="greenness-h">Crop greenness vs a year ago</h2>
+  <p class="muted small">Latest saved ISRO AWiFS reading per district: the change in the vegetation index (NDVI) over about 10 km around the district centre, all crops together. Changes under 0.03 are too small to call. A cross-check only - not used in any outlook.</p>
+  {% if readings %}
+  <div class="table-wrap">
+  <table class="data">
+    <thead><tr><th>District</th><th>Change</th><th>Reading</th><th>Latest image</th><th>Basis</th></tr></thead>
+    <tbody>
+    {% for r in readings %}
+      <tr>
+        <td class="cell-strong">{{ r.district }}</td>
+        <td>{{ r.change }}</td>
+        <td>{{ r.verdict }}</td>
+        <td>{{ r.on_date }}</td>
+        <td class="cell-muted small">{{ r.basis }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  <p class="muted small">Source: {{ readings[0].source }}. A district with too few clear images has no row.</p>
+  {% else %}
+  <p class="muted">No readings saved yet. Run: <code>vervana supply bhoonidhi-ndvi --zone nashik-onion</code></p>
+  {% endif %}
 </section>
 
 <section class="section" aria-labelledby="horizons-h">
