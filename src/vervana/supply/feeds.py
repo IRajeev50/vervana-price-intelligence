@@ -56,6 +56,16 @@ def collect_feed_status(settings: Settings | None = None) -> list[FeedStatus]:
         ),
         docs_url="https://bhoonidhi.nrsc.gov.in/bhoonidhi-api/",
     )
+    modis = FeedStatus(
+        name="modis-ndvi",
+        title="MODIS crop greenness (NASA, backup)",
+        layer="fallback",
+        configured=True,  # the ORNL subset service needs no login
+        state="configured",
+        emits="ndvi_anomaly_modis (display only, not scored)",
+        hint="run: uv run vervana supply modis-ndvi",
+        docs_url="https://modis.ornl.gov/data/modis_webservice.html",
+    )
     imd_ok = bool(settings.imd_district_rainfall_url)
     imd = FeedStatus(
         name="imd-rainfall",
@@ -75,6 +85,7 @@ def collect_feed_status(settings: Settings | None = None) -> list[FeedStatus]:
     return [
         sentinel,
         bhoonidhi,
+        modis,
         imd,
         WeatherNextClient(settings).status(),
         FloodHubClient(settings).status(),
@@ -92,6 +103,7 @@ def observed_supply_counts(session: Session) -> dict[str, int]:
                 [
                     "ndvi_anomaly",
                     "ndvi_anomaly_awifs",
+                    "ndvi_anomaly_modis",
                     "rainfall_deficit_pct",
                     "acreage_change_pct",
                     "sowing_progress_pct",

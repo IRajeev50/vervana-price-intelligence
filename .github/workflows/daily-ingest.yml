@@ -46,6 +46,8 @@ jobs:
           # Sentinel-2 NDVI: the endpoint allows a daily cadence at most; 409 means the
           # CDSE credentials are not set on the host, which is a config gap, not a failure.
           call "supply:ndvi" "$BASE/api/v1/admin/supply/ndvi?days=30"
+          # MODIS crop greenness (display only, no login); repeats store nothing new.
+          call "supply:modis-ndvi" "$BASE/api/v1/admin/supply/modis-ndvi"
           # Rainfall is intentionally not automated: the endpoint needs an IMD CSV body
           # (the public bulletin is a PDF) and has no fetch path configured yet.
           exit $fail

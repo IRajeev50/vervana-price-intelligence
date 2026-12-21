@@ -371,6 +371,45 @@ def admin_supply_ndvi(
     }
 
 
+@router.post("/admin/supply/modis-ndvi")
+def admin_supply_modis_ndvi(
+    zone: str = "",
+    days: int = Query(32, ge=16, le=64),
+    _key: str = Depends(require_api_key),
+):
+    """Fetch MODIS crop greenness for the watch zones (display only, not scored).
+
+    Same code path as `uv run vervana supply modis-ndvi`. Needs no credentials.
+    Re-running stores nothing new for a district and date already saved.
+    """
+    from vervana.connectors.modis import ModisNdviConnector
+    from vervana.supply.zones import load_zones
+    from vervana.time import now_utc
+
+    zones = load_zones()
+    if zone:
+        zones = [z for z in zones if z.zone == zone]
+        if not zones:
+            raise HTTPException(404, f"unknown zone '{zone}'")
+    conn = ModisNdviConnector()
+    try:
+        records = conn.fetch_raw(zones=zones, as_of=now_utc().date(), days=days)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502, detail=f"modis fetch failed: {type(exc).__name__}: {exc}"
+        ) from exc
+    with session_scope() as session:
+        run, result = conn.ingest_with_run(session, records, mode="api")
+    return {
+        "run_id": run.id,
+        "status": run.status,
+        "rows_in": result.rows_in,
+        "accepted": result.accepted,
+        "rejected": result.rejected,
+        "rejection_reasons": result.reason_counts,
+    }
+
+
 @router.post("/admin/supply/rainfall")
 async def admin_supply_rainfall(
     request: Request,

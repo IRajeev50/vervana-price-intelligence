@@ -843,6 +843,52 @@ def supply_bhoonidhi_ndvi(
         typer.echo(f"  rejected [{count}]: {reason}")
 
 
+@supply_app.command("modis-ndvi")
+def supply_modis_ndvi(
+    zone: str = typer.Option("", help="One zone id, e.g. kolar-tomato. Default: every zone."),
+    days: int = typer.Option(32, help="How far back to look for 8-day composites."),
+) -> None:
+    """Crop greenness from NASA MODIS (backup to AWiFS; display only, not scored).
+
+    No login needed. Zones at the same point are fetched once.
+    """
+    from vervana.connectors.modis import ModisNdviConnector
+    from vervana.db.engine import session_scope
+    from vervana.supply.zones import load_zones
+    from vervana.time import now_utc
+
+    zones = load_zones()
+    if zone:
+        zones = [z for z in zones if z.zone == zone]
+        if not zones:
+            typer.echo(f"unknown zone '{zone}' - see data/config/supply_zones.csv", err=True)
+            raise typer.Exit(code=1)
+    conn = ModisNdviConnector()
+    records = conn.fetch_raw(zones=zones, as_of=now_utc().date(), days=days)
+    for r in records:
+        for p in r["pairs"]:
+            typer.echo(
+                f"    {p['product']} {p['on_date']} vs {p['baseline_date']} = {p['change']:+.3f}"
+            )
+        if r["error"]:
+            typer.echo(f"  {r['zone']}: failed - {r['error']}")
+        elif r["anomaly"] is None:
+            typer.echo(f"  {r['zone']}: missing (only {len(r['pairs'])} clear matched pairs)")
+        else:
+            typer.echo(
+                f"  {r['zone']}: {r['anomaly']:+.3f} vs a year ago "
+                f"(median of {len(r['pairs'])} pairs)"
+            )
+    with session_scope() as session:
+        run, result = conn.ingest_with_run(session, records, mode="api")
+        typer.echo(
+            f"ingest_run#{run.id}: rows_in={result.rows_in} "
+            f"accepted={result.accepted} rejected={result.rejected}"
+        )
+    for reason, count in sorted(result.reason_counts.items(), key=lambda kv: -kv[1]):
+        typer.echo(f"  rejected [{count}]: {reason}")
+
+
 @supply_app.command("rainfall-fetch")
 def supply_rainfall_fetch(
     zone: str = typer.Option("", help="Limit to one zone id (default: all zones)."),

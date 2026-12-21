@@ -133,3 +133,31 @@ def test_rainfall_empty_body_without_fetch_url_409(client, monkeypatch):
     monkeypatch.setattr(ImdRainfallConnector, "fetch_raw", _no_url)
     r = client.post("/api/v1/admin/supply/rainfall", headers=H, content="")
     assert r.status_code == 409
+
+
+def test_modis_requires_key(client):
+    assert client.post("/api/v1/admin/supply/modis-ndvi").status_code == 401
+
+
+def test_modis_endpoint_ingests(client, monkeypatch):
+    from vervana.connectors.modis import ModisNdviConnector
+
+    record = {
+        "zone": "kolar-tomato",
+        "district": "Kolar",
+        "on_date": "2026-12-03",
+        "anomaly": -0.004,
+        "pairs": [
+            {"product": "MOD09A1", "on_date": "2026-12-03", "baseline_date": "2025-12-03",
+             "current_mean": 0.5, "baseline_mean": 0.504, "change": c}
+            for c in (-0.01, -0.004, 0.002)
+        ],
+        "error": None,
+    }
+    monkeypatch.setattr(ModisNdviConnector, "fetch_raw", lambda self, **_: [record])
+    r = client.post("/api/v1/admin/supply/modis-ndvi", headers=H)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert (body["rows_in"], body["accepted"], body["rejected"]) == (1, 1, 0)
+    assert len(_signals("ndvi_anomaly_modis")) == 1
+    assert client.post("/api/v1/admin/supply/modis-ndvi?zone=bogus", headers=H).status_code == 404

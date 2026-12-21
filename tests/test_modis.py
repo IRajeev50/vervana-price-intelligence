@@ -224,3 +224,44 @@ def test_ingest_stores_once_and_rejects_reasons(session):
     assert row.region == "Kolar"
     assert row.on_date == date(2026, 12, 3)
     assert "median of 3 matched 8-day pairs (-0.030 to -0.010)" in row.value_text
+
+
+# --- wiring ---------------------------------------------------------------------------
+
+
+def test_modis_kind_is_described_but_never_scored():
+    from vervana.intelligence.signals import SIGNAL_KINDS, STEP_SIGNALS
+
+    assert MODIS_SIGNAL_KIND in SIGNAL_KINDS
+    assert all(MODIS_SIGNAL_KIND not in kinds for kinds in STEP_SIGNALS.values())
+
+
+def _cli_records() -> list[dict]:
+    good = _record()
+    good["pairs"] = good["pairs"] * 2 + good["pairs"][:2]  # 8 pairs
+    missing = _record(zone="agra-potato", district="Agra", anomaly=None)
+    missing["pairs"] = _record()["pairs"][:1]
+    return [good, missing]
+
+
+def test_cli_modis_ndvi_prints_and_stores(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from vervana.db.base import Base
+    from vervana.db.engine import make_engine
+
+    url = f"sqlite:///{tmp_path / 'm.sqlite3'}"
+    monkeypatch.setenv("VERVANA_DATABASE_URL", url)
+    Base.metadata.create_all(make_engine(url))
+    monkeypatch.setattr(ModisNdviConnector, "fetch_raw", lambda self, **_: _cli_records())
+    from vervana.cli import app
+
+    result = CliRunner().invoke(app, ["supply", "modis-ndvi"])
+    assert result.exit_code == 0, result.output
+    assert "kolar-tomato: -0.020 vs a year ago (median of 8 pairs)" in result.output
+    assert "agra-potato: missing (only 1 clear matched pairs)" in result.output
+    assert "MOD09A1 2026-12-03 vs 2025-12-03 = -0.030" in result.output
+    assert "accepted=1" in result.output
+
+    bad = CliRunner().invoke(app, ["supply", "modis-ndvi", "--zone", "nowhere"])
+    assert bad.exit_code == 1
