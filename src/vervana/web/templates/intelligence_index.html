@@ -79,17 +79,17 @@
   <p class="muted small">Latest saved reading per district: ISRO AWiFS where available, NASA MODIS (coarser, 500 m) as a backup. It shows the change in the vegetation index (NDVI) over about 10 km around the district centre, all crops together. Changes under 0.03 are too small to call. Display only - not used in any outlook.</p>
   {% if readings %}
   <div class="table-wrap">
-  <table class="data">
+  <table class="data data--stack">
     <thead><tr><th>District</th><th>Source</th><th>Change</th><th>Reading</th><th>Latest image</th><th>Basis</th></tr></thead>
     <tbody>
     {% for r in readings %}
       <tr>
         <td class="cell-strong">{{ r.district }}</td>
-        <td>{{ r.sensor }}</td>
-        <td>{{ r.change }}</td>
-        <td>{{ r.verdict }}</td>
-        <td>{{ r.on_date }}</td>
-        <td class="cell-muted small">{{ r.basis }}</td>
+        <td data-label="Source">{{ r.sensor }}</td>
+        <td data-label="Change">{{ r.change }}</td>
+        <td data-label="Reading">{{ r.verdict }}</td>
+        <td data-label="Latest image">{{ r.on_date }}</td>
+        <td class="cell-muted small" data-label="Basis">{{ r.basis }}</td>
       </tr>
     {% endfor %}
     </tbody>

@@ -113,6 +113,8 @@ def test_page_shows_modis_backup_rows_and_both_credits(client):
         s.add(_modis("Kolar", date(2026, 12, 3), -0.004))
     html = client.get("/intelligence").text
     assert "MODIS (backup)" in html
+    # Stacks into labelled lines on phones, like the feeds table (six columns clip there).
+    assert 'class="data data--stack"' in html and 'data-label="Basis"' in html
     assert "National Remote Sensing Centre, ISRO" in html and "NASA MODIS" in html
 
 
