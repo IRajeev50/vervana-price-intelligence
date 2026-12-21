@@ -76,15 +76,16 @@
 
 <section class="section" aria-labelledby="greenness-h">
   <h2 id="greenness-h">Crop greenness vs a year ago</h2>
-  <p class="muted small">Latest saved ISRO AWiFS reading per district: the change in the vegetation index (NDVI) over about 10 km around the district centre, all crops together. Changes under 0.03 are too small to call. A cross-check only - not used in any outlook.</p>
+  <p class="muted small">Latest saved reading per district: ISRO AWiFS where available, NASA MODIS (coarser, 500 m) as a backup. It shows the change in the vegetation index (NDVI) over about 10 km around the district centre, all crops together. Changes under 0.03 are too small to call. Display only - not used in any outlook.</p>
   {% if readings %}
   <div class="table-wrap">
   <table class="data">
-    <thead><tr><th>District</th><th>Change</th><th>Reading</th><th>Latest image</th><th>Basis</th></tr></thead>
+    <thead><tr><th>District</th><th>Source</th><th>Change</th><th>Reading</th><th>Latest image</th><th>Basis</th></tr></thead>
     <tbody>
     {% for r in readings %}
       <tr>
         <td class="cell-strong">{{ r.district }}</td>
+        <td>{{ r.sensor }}</td>
         <td>{{ r.change }}</td>
         <td>{{ r.verdict }}</td>
         <td>{{ r.on_date }}</td>
@@ -94,9 +95,9 @@
     </tbody>
   </table>
   </div>
-  <p class="muted small">Source: {{ readings[0].source }}. A district with too few clear images has no row.</p>
+  <p class="muted small">Sources: {{ readings | map(attribute="source") | unique | join("; ") }}. A district with too few clear images from either has no row.</p>
   {% else %}
-  <p class="muted">No readings saved yet. Run: <code>vervana supply bhoonidhi-ndvi --zone nashik-onion</code></p>
+  <p class="muted">No readings saved yet. Run: <code>vervana supply modis-ndvi</code></p>
   {% endif %}
 </section>
 

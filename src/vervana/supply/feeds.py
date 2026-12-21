@@ -116,20 +116,38 @@ def observed_supply_counts(session: Session) -> dict[str, int]:
     return {kind: n for kind, n in rows}
 
 
-def latest_awifs_readings(session: Session) -> list[dict]:
-    """The newest AWiFS reading per district, by name (display only)."""
-    from vervana.supply.awifs import AWIFS_SIGNAL_KIND, MIN_CLEAR_CHANGE
+#: A newer MODIS reading replaces an AWiFS one only when AWiFS is older than this.
+AWIFS_STALE_DAYS = 30
 
+
+def _latest_by_district(session: Session, kind: str) -> dict[str, ContextSignal]:
     latest: dict[str, ContextSignal] = {}
     for row in session.scalars(
         select(ContextSignal)
-        .where(ContextSignal.signal_type == AWIFS_SIGNAL_KIND)
+        .where(ContextSignal.signal_type == kind)
         .order_by(ContextSignal.on_date.desc(), ContextSignal.id.desc())
     ):
         if row.value_numeric is not None:
             latest.setdefault(row.region, row)
+    return latest
+
+
+def latest_greenness_readings(session: Session) -> list[dict]:
+    """One crop-greenness reading per district (display only, never scored).
+
+    AWiFS (56 m) when the district has one; otherwise, or when the AWiFS reading
+    is more than AWIFS_STALE_DAYS older than the MODIS one, MODIS (500 m) as backup.
+    """
+    from vervana.supply.awifs import AWIFS_SIGNAL_KIND, MIN_CLEAR_CHANGE
+    from vervana.supply.modis import MODIS_SIGNAL_KIND
+
+    awifs = _latest_by_district(session, AWIFS_SIGNAL_KIND)
+    modis = _latest_by_district(session, MODIS_SIGNAL_KIND)
     out = []
-    for district, row in sorted(latest.items()):
+    for district in sorted(set(awifs) | set(modis)):
+        a, m = awifs.get(district), modis.get(district)
+        use_modis = a is None or (m is not None and (m.on_date - a.on_date).days > AWIFS_STALE_DAYS)
+        row = m if use_modis else a
         change = float(row.value_numeric)
         if abs(change) < MIN_CLEAR_CHANGE:
             verdict = "no clear change"
@@ -143,6 +161,7 @@ def latest_awifs_readings(session: Session) -> list[dict]:
                 "on_date": row.on_date.isoformat(),
                 "basis": row.value_text or "",
                 "source": row.source,
+                "sensor": "MODIS (backup)" if use_modis else "AWiFS",
             }
         )
     return out
