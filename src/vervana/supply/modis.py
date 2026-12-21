@@ -61,7 +61,8 @@ def _ndvi(c: Composite, mask: np.ndarray) -> float:
 
 def pair_ndvi(now: Composite, then: Composite) -> tuple[float, float] | None:
     """Mean NDVI now and a year earlier, over pixels clear in both; None if too cloudy."""
-    if now.state.shape != then.state.shape or now.state.size == 0:
+    shapes = {a.shape for c in (now, then) for a in (c.red, c.nir, c.state)}
+    if len(shapes) != 1 or now.state.size == 0:
         return None
     both = clear(now) & clear(then)
     if both.mean() < MIN_CLEAR_SHARE:

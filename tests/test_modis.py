@@ -283,3 +283,77 @@ def test_requests_for_one_point_run_in_parallel():
     )
     assert rec["error"] is None
     assert rec["anomaly"] == pytest.approx(-0.02, abs=1e-3)
+
+
+# --- review fixes: unexpected answers stay per zone, and the run is still recorded ------
+
+
+def _one_bad_zone(bad) -> list[dict]:
+    """Nashik gets `bad(request)`; Kolar gets good data."""
+    fake = FakeOrnl(_year_pairs(13.14, DEC, EIGHT))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if float(request.url.params["latitude"]) == 20.00:
+            return bad(request)
+        return fake(request)
+
+    return _conn().fetch_raw(
+        zones=[NASHIK, KOLAR], as_of=date(2026, 12, 10), transport=httpx.MockTransport(handler)
+    )
+
+
+def _timeout(request):
+    raise httpx.ReadTimeout("timed out", request=request)
+
+
+def _decoding(request):
+    raise httpx.DecodingError("bad gzip", request=request)
+
+
+@pytest.mark.parametrize(
+    ("bad", "says"),
+    [
+        (_timeout, "ReadTimeout"),
+        (_decoding, "DecodingError"),
+        (lambda r: httpx.Response(200, json=[]), "unreadable"),
+        (lambda r: httpx.Response(200, text="<html>busy</html>"), "unreadable"),
+        (
+            lambda r: httpx.Response(
+                200, json={"subset": [{"modis_date": "A2026313", "calendar_date": "2026-11-09"}]}
+            ),
+            "KeyError",
+        ),
+    ],
+)
+def test_unexpected_answers_fail_only_that_zone(bad, says):
+    by_zone = {r["zone"]: r for r in _one_bad_zone(bad)}
+    assert says in by_zone["nashik-onion"]["error"]
+    assert by_zone["nashik-onion"]["anomaly"] is None
+    assert by_zone["kolar-tomato"]["anomaly"] == pytest.approx(-0.02, abs=1e-3)
+
+
+def test_bands_of_different_length_are_not_paired():
+    now = _c([500] * 3, [3000] * 4, [0] * 4)
+    then = _c([500] * 4, [3000] * 4, [0] * 4)
+    assert pair_ndvi(now, then) is None
+
+
+def test_run_is_recorded_when_one_zone_fails(session):
+    from vervana.models.ingest import IngestRun
+
+    conn = _conn()
+    records = _one_bad_zone(_timeout)
+    run, result = conn.ingest_with_run(session, records, mode="api")
+    assert (result.accepted, result.rejected) == (1, 1)
+    assert session.get(IngestRun, run.id) is not None
+
+
+def test_failing_point_stops_queued_requests():
+    """Once a request has failed for good, the rest of that point's queue is cancelled."""
+    fake = FakeOrnl({}, fail_lat=13.14)
+    [rec] = _conn().fetch_raw(
+        zones=[KOLAR], as_of=date(2026, 12, 10), transport=httpx.MockTransport(fake)
+    )
+    assert "503" in rec["error"] and "stopped" not in rec["error"]
+    # 12 jobs x 3 attempts = 36 without cancelling; at most the 6 running ones finish.
+    assert len(fake.requests) <= 6 * 3

@@ -67,9 +67,11 @@ jobs:
             echo "MODIS runs on Mondays (or a manual run) - skipped today"; exit 0
           fi
           fail=0
+          # No curl --retry: a retry while the server is still working could store a
+          # reading twice. A failed zone is simply tried again next week.
           for zone in $(tail -n +2 data/config/supply_zones.csv | cut -d, -f1); do
             echo "=== supply:modis-ndvi:$zone"
-            code=$(curl -sS --max-time 300 --retry 1 --retry-all-errors --retry-delay 30 \
+            code=$(curl -sS --max-time 300 \
               -o /tmp/resp.json -w '%{http_code}' \
               -X POST -H "X-API-Key: $API_KEY" \
               "$BASE/api/v1/admin/supply/modis-ndvi?zone=$zone") || code=000

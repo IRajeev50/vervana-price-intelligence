@@ -14,6 +14,7 @@ satellites; fewer than MIN_PAIRS pairs and the district is reported missing.
 from __future__ import annotations
 
 import statistics
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
@@ -96,13 +97,32 @@ class ModisNdviConnector(Connector):
     ) -> dict:
         windows = {"now": (start, end), "then": (_year_earlier(start), _year_earlier(end))}
         jobs = [(p, w, b) for p in MODIS_PRODUCTS for w in windows for b in BANDS]
+        # Set by the first request that fails for good; the others stop before their
+        # next attempt, so a failing point does not run (and retry) all twelve.
+        stop = threading.Event()
+        first_error: list[Exception] = []  # the real cause, not a "stopped" follow-on
+
+        def fetch(job: tuple[str, str, str]) -> list[dict]:
+            try:
+                return self._get(client, job[0], zone, *windows[job[1]], job[2], stop=stop)
+            except Exception as exc:
+                if not stop.is_set():
+                    first_error.append(exc)
+                stop.set()
+                raise
+
         try:
-            with ThreadPoolExecutor(max_workers=REQUEST_WORKERS) as pool:
-                futures = {
-                    job: pool.submit(self._get, client, job[0], zone, *windows[job[1]], job[2])
-                    for job in jobs
-                }
-                answers = {job: f.result() for job, f in futures.items()}
+            pool = ThreadPoolExecutor(max_workers=REQUEST_WORKERS)
+            try:
+                futures = {job: pool.submit(fetch, job) for job in jobs}
+                try:
+                    answers = {job: f.result() for job, f in futures.items()}
+                except Exception as exc:
+                    raise (first_error[0] if first_error else exc) from None
+            finally:
+                # On a failure, drop the queued requests instead of waiting for them all:
+                # a slow point must not outlive the caller's timeout and be retried twice.
+                pool.shutdown(wait=True, cancel_futures=True)
             pairs = []
             for product in MODIS_PRODUCTS:
                 now = self._composites({b: answers[(product, "now", b)] for b in BANDS})
@@ -126,6 +146,9 @@ class ModisNdviConnector(Connector):
                     )
         except FetchFailed as exc:
             return {"on_date": None, "anomaly": None, "pairs": [], "error": str(exc)}
+        except Exception as exc:  # an answer shaped unlike ORNL's: this point only
+            reason = f"{type(exc).__name__}: {exc}"
+            return {"on_date": None, "anomaly": None, "pairs": [], "error": reason}
         pairs.sort(key=lambda p: (p["on_date"], p["product"]), reverse=True)
         enough = len(pairs) >= MIN_PAIRS
         return {
@@ -169,6 +192,8 @@ class ModisNdviConnector(Connector):
         start: date,
         end: date,
         band: str,
+        *,
+        stop: threading.Event | None = None,
     ) -> list[dict]:
         params = {
             "latitude": zone.lat,
@@ -181,13 +206,17 @@ class ModisNdviConnector(Connector):
         }
         last = "no answer"
         for attempt in range(RETRIES + 1):
+            if stop is not None and stop.is_set():
+                raise FetchFailed(f"stopped: another request for this point failed ({last})")
             if attempt:
                 time.sleep(self.retry_pause_s)
             try:
                 resp = client.get(f"{API_BASE}/{product}/subset", params=params)
-            except httpx.TransportError as exc:
+            except httpx.TransportError as exc:  # timeouts, refused, reset: retry
                 last = f"{type(exc).__name__}: {exc}"
                 continue
+            except httpx.HTTPError as exc:  # decoding, redirects: retrying will not help
+                raise FetchFailed(f"{type(exc).__name__}: {exc}") from exc
             if resp.status_code >= 500:
                 last = f"HTTP {resp.status_code} from ORNL ({product} {band})"
                 continue
