@@ -29,6 +29,9 @@ jobs:
           call () {
             name="$1"; url="$2"
             echo "=== $name"
+            # Space calls out: the host's edge has answered plain-text 429s to this job
+            # (not the app's JSON limiter); curl's --retry honours Retry-After on top.
+            sleep "${CALL_GAP_SECONDS:-15}"
             code=$(curl -sS --max-time 600 --retry 2 --retry-all-errors --retry-delay 30 \
               -o /tmp/resp.json -w '%{http_code}' \
               -X POST -H "X-API-Key: $API_KEY" "$url") || code=000

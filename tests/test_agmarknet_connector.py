@@ -329,6 +329,61 @@ def test_fetch_4xx_fails_immediately_without_retry(monkeypatch):
     assert client.calls == 1  # 4xx is not retried
 
 
+_CAPTCHA_BODY = {
+    "detail": "Captcha key and captcha value are required.",
+    "code": "TOKEN_OR_CAPTCHA_REQUIRED",
+}
+
+
+def test_fetch_captcha_gate_raises_clear_access_error(monkeypatch):
+    """Since Oct 2026 the daily state report answers 400 TOKEN_OR_CAPTCHA_REQUIRED for
+    every date. That must surface as a named, non-retried access error, not a bare 400."""
+    from vervana.connectors import agmarknet as mod
+    from vervana.connectors.agmarknet import FetchError, SourceAccessError
+
+    client = _FlakyClient(
+        [_StubResponse(200, _filters_payload())] + [_StubResponse(400, _CAPTCHA_BODY)] * 4
+    )
+    monkeypatch.setattr(mod.httpx, "Client", client)
+    with pytest.raises(SourceAccessError) as excinfo:
+        AgmarknetConnector().fetch_raw(settings=_settings(), sleep=lambda s: None, today=_TODAY)
+    assert isinstance(excinfo.value, FetchError)
+    msg = str(excinfo.value)
+    assert "TOKEN_OR_CAPTCHA_REQUIRED" in msg
+    assert "captcha" in msg.lower()
+    assert client.calls == 2  # filters, then one report call: never retried
+
+
+def test_fetch_captcha_gate_is_not_skipped_like_a_missing_day(monkeypatch):
+    """A gated day must not be mistaken for 'nothing reported' and silently skipped."""
+    from vervana.connectors import agmarknet as mod
+    from vervana.connectors.agmarknet import SourceAccessError
+
+    client = _FlakyClient(
+        [_StubResponse(200, _filters_payload())] + [_StubResponse(400, _CAPTCHA_BODY)] * 7
+    )
+    monkeypatch.setattr(mod.httpx, "Client", client)
+    with pytest.raises(SourceAccessError):
+        AgmarknetConnector().fetch_raw(
+            settings=_settings(agmarknet_lookback_days=7),
+            sleep=lambda s: None,
+            today=_TODAY,
+        )
+
+
+def test_fetch_other_400_still_raises_http_error(monkeypatch):
+    import httpx
+
+    from vervana.connectors import agmarknet as mod
+
+    client = _FlakyClient(
+        [_StubResponse(200, _filters_payload()), _StubResponse(400, {"detail": "bad date"})]
+    )
+    monkeypatch.setattr(mod.httpx, "Client", client)
+    with pytest.raises(httpx.HTTPStatusError):
+        AgmarknetConnector().fetch_raw(settings=_settings(), sleep=lambda s: None, today=_TODAY)
+
+
 def test_fetch_unknown_state_fails_loudly(monkeypatch):
     from vervana.connectors import agmarknet as mod
     from vervana.connectors.agmarknet import FetchError

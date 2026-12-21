@@ -21,8 +21,11 @@ Prices are Rs per quintal (100 kg); quintal->kg is a defined conversion (seeded)
 these rows get a real canonical Rs/kg.
 
 Robustness the spec calls for:
-  * No API key — the 2.0 report endpoints are public, but they expect browser-like
+  * No API key — the 2.0 report endpoints were public, but they expect browser-like
     Origin/Referer/User-Agent headers, without which the edge answers 403.
+    Since 2026-10-09 the daily state report answers 400 TOKEN_OR_CAPTCHA_REQUIRED for
+    every date (the portal now sends a solved captcha or a guest-login token). That is
+    raised as SourceAccessError, never retried and never skipped as an empty day.
   * Bounded retries with exponential backoff, 429 that pauses rather than hot-retries,
     404 treated as "nothing reported that day" (not an error), other 4xx raised loudly.
   * Each run walks back VERVANA_AGMARKNET_LOOKBACK_DAYS days (newest first) so a fresh
@@ -171,6 +174,12 @@ REQUIRED = ("market", "commodity", "arrival_date", "min_price", "max_price", "mo
 _DATE_FORMATS = ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y", "%d/%m/%y")
 
 
+# Agmarknet 2.0's error code when a report endpoint wants a solved portal captcha or
+# a signed-in (OTP) access token. Seen on daily-report-state for every date since
+# 2026-10-09; before that the endpoint was keyless.
+ACCESS_GATE_CODE = "TOKEN_OR_CAPTCHA_REQUIRED"
+
+
 class SchemaError(ValueError):
     """Raised when a required field is absent from a record (loud, not silent)."""
 
@@ -181,6 +190,25 @@ class FetchError(RuntimeError):
     The message is user-facing (the CLI prints it), so it names the cause, the
     configured budget, and the env vars that tune it.
     """
+
+
+class SourceAccessError(FetchError):
+    """Raised when Agmarknet refuses the request behind a captcha or login gate.
+
+    Not retried and not treated as "no data that day": the same request fails the same
+    way every time, and the fix is a source or access decision, not a code change.
+    """
+
+
+def _access_gate_detail(resp) -> str | None:
+    """Return the source's message if a 400 is the captcha/token gate, else None."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict) or body.get("code") != ACCESS_GATE_CODE:
+        return None
+    return str(body.get("detail") or ACCESS_GATE_CODE)
 
 
 def _lower_keys(record: dict) -> dict:
@@ -453,6 +481,13 @@ class AgmarknetConnector(Connector):
                 )
                 sleep(wait)
                 continue
+            if resp.status_code == 400 and (detail := _access_gate_detail(resp)):
+                raise SourceAccessError(
+                    f"Agmarknet 2.0 refused {url} with 400 {ACCESS_GATE_CODE} "
+                    f"({detail}). The endpoint now requires a solved portal captcha or "
+                    f"a signed-in access token, so unattended ingest cannot fetch it; "
+                    f"this needs a different source or authorised access, not a retry."
+                )
             # Other 4xx: blocked/malformed request — do not retry, fail loudly.
             resp.raise_for_status()
         raise FetchError(
