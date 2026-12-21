@@ -265,3 +265,21 @@ def test_cli_modis_ndvi_prints_and_stores(tmp_path, monkeypatch):
 
     bad = CliRunner().invoke(app, ["supply", "modis-ndvi", "--zone", "nowhere"])
     assert bad.exit_code == 1
+
+
+def test_requests_for_one_point_run_in_parallel():
+    """Each ORNL request takes 7-32 s, so one point's 12 must not run one by one."""
+    import threading
+
+    barrier = threading.Barrier(4, timeout=5)
+    fake = FakeOrnl(_year_pairs(13.14, DEC, EIGHT))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        barrier.wait()  # breaks unless 4 requests are in flight at once
+        return fake(request)
+
+    [rec] = _conn().fetch_raw(
+        zones=[KOLAR], as_of=date(2026, 12, 10), transport=httpx.MockTransport(handler)
+    )
+    assert rec["error"] is None
+    assert rec["anomaly"] == pytest.approx(-0.02, abs=1e-3)

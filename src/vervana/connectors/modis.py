@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import statistics
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 
 import httpx
@@ -40,6 +41,9 @@ BANDS = ("sur_refl_b01", "sur_refl_b02", "sur_refl_state_500m")
 BOX_HALF_KM = 5
 TIMEOUT_SECONDS = 120
 RETRIES = 2
+#: Requests for one point run this many at a time. ORNL takes 7-32 s per request
+#: (measured 2026-12-21), so twelve in a row would take minutes per district.
+REQUEST_WORKERS = 6
 
 
 def _modis_date(day: date) -> str:
@@ -68,7 +72,7 @@ class ModisNdviConnector(Connector):
         *,
         zones: list[SupplyZone],
         as_of: date,
-        days: int = 32,
+        days: int = 48,
         transport: httpx.BaseTransport | None = None,
     ) -> list[dict]:
         """One record per zone; zones at the same point share one fetch."""
@@ -90,13 +94,19 @@ class ModisNdviConnector(Connector):
     def _point_reading(
         self, client: httpx.Client, zone: SupplyZone, start: date, end: date
     ) -> dict:
+        windows = {"now": (start, end), "then": (_year_earlier(start), _year_earlier(end))}
+        jobs = [(p, w, b) for p in MODIS_PRODUCTS for w in windows for b in BANDS]
         try:
+            with ThreadPoolExecutor(max_workers=REQUEST_WORKERS) as pool:
+                futures = {
+                    job: pool.submit(self._get, client, job[0], zone, *windows[job[1]], job[2])
+                    for job in jobs
+                }
+                answers = {job: f.result() for job, f in futures.items()}
             pairs = []
             for product in MODIS_PRODUCTS:
-                now = self._composites(client, product, zone, start, end)
-                then = self._composites(
-                    client, product, zone, _year_earlier(start), _year_earlier(end)
-                )
+                now = self._composites({b: answers[(product, "now", b)] for b in BANDS})
+                then = self._composites({b: answers[(product, "then", b)] for b in BANDS})
                 for doy, (on_date, c_now) in now.items():
                     if doy not in then:
                         continue  # not published yet, or missing a year ago
@@ -125,16 +135,15 @@ class ModisNdviConnector(Connector):
             "error": None,
         }
 
-    def _composites(
-        self, client: httpx.Client, product: str, zone: SupplyZone, start: date, end: date
-    ) -> dict[str, tuple[str, Composite]]:
+    @staticmethod
+    def _composites(answers: dict[str, list[dict]]) -> dict[str, tuple[str, Composite]]:
         """{day of year: (calendar date, composite)} for composites with all bands."""
         import numpy as np
 
         bands: dict[str, dict[str, list]] = {}
         dates: dict[str, str] = {}
-        for band in BANDS:
-            for item in self._get(client, product, zone, start, end, band):
+        for band, items in answers.items():
+            for item in items:
                 md = item["modis_date"]
                 dates[md] = item["calendar_date"]
                 bands.setdefault(md, {})[band] = item["data"]

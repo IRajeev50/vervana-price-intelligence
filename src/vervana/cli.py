@@ -846,7 +846,7 @@ def supply_bhoonidhi_ndvi(
 @supply_app.command("modis-ndvi")
 def supply_modis_ndvi(
     zone: str = typer.Option("", help="One zone id, e.g. kolar-tomato. Default: every zone."),
-    days: int = typer.Option(32, help="How far back to look for 8-day composites."),
+    days: int = typer.Option(48, help="How far back to look for 8-day composites."),
 ) -> None:
     """Crop greenness from NASA MODIS (backup to AWiFS; display only, not scored).
 

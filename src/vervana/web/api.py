@@ -374,7 +374,7 @@ def admin_supply_ndvi(
 @router.post("/admin/supply/modis-ndvi")
 def admin_supply_modis_ndvi(
     zone: str = "",
-    days: int = Query(32, ge=16, le=64),
+    days: int = Query(48, ge=16, le=64),
     _key: str = Depends(require_api_key),
 ):
     """Fetch MODIS crop greenness for the watch zones (display only, not scored).
