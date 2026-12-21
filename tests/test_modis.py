@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+from datetime import date, timedelta
+
+import httpx
 import numpy as np
 import pytest
+from sqlalchemy import select
 
-from vervana.supply.modis import Composite, clear, pair_ndvi
+from vervana.connectors.modis import ModisNdviConnector
+from vervana.models.context import ContextSignal
+from vervana.supply.modis import MODIS_SIGNAL_KIND, Composite, clear, pair_ndvi
+from vervana.supply.zones import SupplyZone
 
 
 def _c(red, nir, state):
@@ -31,3 +38,189 @@ def test_pair_missing_under_half_clear():
     now = _c([500] * 4, [3000] * 4, [0, 1, 1, 0])
     then = _c([500] * 4, [3000] * 4, [0, 0, 0, 1])
     assert pair_ndvi(now, then) is None  # 1 of 4 clear in both
+
+
+# --- connector ------------------------------------------------------------------------
+
+KOLAR = SupplyZone("kolar-tomato", "Kolar", "Karnataka", 13.14, 78.13)
+KOLAR_2 = SupplyZone("kolar-capsicum", "Kolar", "Karnataka", 13.14, 78.13)
+NASHIK = SupplyZone("nashik-onion", "Nashik", "Maharashtra", 20.00, 73.79)
+
+
+def _bands(ndvi: float, pixels: int = 4, state: int = 0) -> dict[str, list[int]]:
+    red = 1000
+    nir = round(red * (1 + ndvi) / (1 - ndvi))
+    return {
+        "sur_refl_b01": [red] * pixels,
+        "sur_refl_b02": [nir] * pixels,
+        "sur_refl_state_500m": [state] * pixels,
+    }
+
+
+def _mdate(year: int, doy: int) -> str:
+    return f"A{year}{doy:03d}"
+
+
+class FakeOrnl:
+    """Answers /{product}/subset from {(product, lat, modis_date): bands}."""
+
+    def __init__(self, data: dict, fail_lat: float | None = None):
+        self.data = data
+        self.fail_lat = fail_lat
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        q = request.url.params
+        lat = float(q["latitude"])
+        if lat == self.fail_lat:
+            return httpx.Response(503, text="busy")
+        product = request.url.path.rstrip("/").split("/")[-2]
+        start, end, band = q["startDate"], q["endDate"], q["band"]
+        subset = []
+        for (p, la, md), bands in sorted(self.data.items(), key=lambda kv: kv[0][2]):
+            if p == product and la == lat and start <= md <= end:
+                day = date(int(md[1:5]), 1, 1) + timedelta(days=int(md[5:]) - 1)
+                subset.append(
+                    {
+                        "modis_date": md,
+                        "calendar_date": day.isoformat(),
+                        "band": band,
+                        "data": bands[band],
+                    }
+                )
+        return httpx.Response(200, json={"subset": subset})
+
+
+def _conn() -> ModisNdviConnector:
+    conn = ModisNdviConnector()
+    conn.retry_pause_s = 0
+    return conn
+
+
+def _year_pairs(lat: float, doys: list[tuple[int, int]], changes: list[float], base=0.6) -> dict:
+    """doys: [(current_year, doy)]; each product gets the next change in order."""
+    data, it = {}, iter(changes)
+    for product in ("MOD09A1", "MYD09A1"):
+        for year, doy in doys:
+            data[(product, lat, _mdate(year - 1, doy))] = _bands(base)
+            data[(product, lat, _mdate(year, doy))] = _bands(base + next(it))
+    return data
+
+
+DEC = [(2026, 313), (2026, 321), (2026, 329), (2026, 337)]
+EIGHT = [-0.05, -0.03, -0.02, -0.02, -0.02, -0.02, 0.0, 0.01]
+
+
+def test_fetch_pairs_same_day_of_year_and_takes_median():
+    fake = FakeOrnl(_year_pairs(13.14, DEC, EIGHT))
+    [rec] = _conn().fetch_raw(
+        zones=[KOLAR], as_of=date(2026, 12, 10), transport=httpx.MockTransport(fake)
+    )
+    assert rec["error"] is None
+    assert len(rec["pairs"]) == 8
+    assert rec["anomaly"] == pytest.approx(-0.02, abs=1e-3)
+    assert rec["on_date"] == "2026-12-03"  # newest current composite, A2026337
+    assert rec["pairs"][0]["on_date"] == "2026-12-03"
+    assert rec["pairs"][0]["baseline_date"] == "2025-12-03"
+
+
+def test_fetch_across_new_year():
+    doys = [(2026, 353), (2026, 361), (2027, 1), (2027, 9)]
+    fake = FakeOrnl(_year_pairs(13.14, doys, EIGHT))
+    [rec] = _conn().fetch_raw(
+        zones=[KOLAR], as_of=date(2027, 1, 10), transport=httpx.MockTransport(fake)
+    )
+    got = {(p["on_date"], p["baseline_date"]) for p in rec["pairs"]}
+    assert ("2027-01-01", "2026-01-01") in got
+    assert ("2026-12-19", "2025-12-19") in got
+    assert len(rec["pairs"]) == 8
+    assert rec["on_date"] == "2027-01-09"
+
+
+def test_unpublished_composite_is_skipped():
+    data = _year_pairs(13.14, DEC, EIGHT)
+    for product in ("MOD09A1", "MYD09A1"):
+        del data[(product, 13.14, "A2026337")]
+    [rec] = _conn().fetch_raw(
+        zones=[KOLAR], as_of=date(2026, 12, 10), transport=httpx.MockTransport(FakeOrnl(data))
+    )
+    assert rec["error"] is None
+    assert len(rec["pairs"]) == 6
+    assert rec["on_date"] == "2026-11-25"
+
+
+def test_cloudy_and_too_few_pairs_is_missing():
+    data = _year_pairs(13.14, DEC, EIGHT)
+    for key in list(data):
+        if key[2] != "A2026313":
+            data[key] = _bands(0.6, state=1)  # cloudy
+    [rec] = _conn().fetch_raw(
+        zones=[KOLAR], as_of=date(2026, 12, 10), transport=httpx.MockTransport(FakeOrnl(data))
+    )
+    assert rec["error"] is None
+    assert rec["anomaly"] is None
+
+
+def test_one_zone_failing_does_not_stop_others():
+    fake = FakeOrnl(_year_pairs(13.14, DEC, EIGHT), fail_lat=20.00)
+    recs = _conn().fetch_raw(
+        zones=[NASHIK, KOLAR], as_of=date(2026, 12, 10), transport=httpx.MockTransport(fake)
+    )
+    by_zone = {r["zone"]: r for r in recs}
+    assert "503" in by_zone["nashik-onion"]["error"]
+    assert by_zone["nashik-onion"]["anomaly"] is None
+    assert by_zone["kolar-tomato"]["anomaly"] == pytest.approx(-0.02, abs=1e-3)
+
+
+def test_same_point_fetched_once():
+    fake = FakeOrnl(_year_pairs(13.14, DEC, EIGHT))
+    recs = _conn().fetch_raw(
+        zones=[KOLAR, KOLAR_2], as_of=date(2026, 12, 10), transport=httpx.MockTransport(fake)
+    )
+    assert len(fake.requests) == 12  # 2 products x 3 bands x 2 years
+    assert [r["zone"] for r in recs] == ["kolar-tomato", "kolar-capsicum"]
+    assert recs[0]["anomaly"] == recs[1]["anomaly"]
+
+
+def _record(zone="kolar-tomato", district="Kolar", anomaly=-0.02, error=None) -> dict:
+    pairs = [
+        {
+            "product": "MOD09A1",
+            "on_date": "2026-12-03",
+            "baseline_date": "2025-12-03",
+            "current_mean": 0.58,
+            "baseline_mean": 0.6,
+            "change": c,
+        }
+        for c in (-0.03, -0.02, -0.01)
+    ]
+    return {
+        "zone": zone,
+        "district": district,
+        "on_date": "2026-12-03" if anomaly is not None else None,
+        "anomaly": anomaly,
+        "pairs": pairs if anomaly is not None else [],
+        "error": error,
+    }
+
+
+def test_ingest_stores_once_and_rejects_reasons(session):
+    records = [
+        _record(),
+        _record(zone="kolar-capsicum"),
+        _record(district="Agra", anomaly=None),
+        _record(district="Nashik", anomaly=None, error="HTTP 503"),
+    ]
+    result = _conn().ingest(session, records)
+    assert result.accepted == 1
+    assert result.reason_counts == {
+        "already_stored": 1,
+        "too_few_clear_pairs": 1,
+        "fetch_failed: HTTP 503": 1,
+    }
+    [row] = session.scalars(select(ContextSignal)).all()
+    assert row.signal_type == MODIS_SIGNAL_KIND
+    assert row.region == "Kolar"
+    assert row.on_date == date(2026, 12, 3)
+    assert "median of 3 matched 8-day pairs (-0.030 to -0.010)" in row.value_text
