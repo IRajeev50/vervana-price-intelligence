@@ -402,6 +402,14 @@ table.data--feeds th:nth-child(4) { width: 26%; }
   table.data--feeds tr:last-child { border-bottom: none; }
   table.data--feeds td { border-bottom: none; padding: 3px 14px; }
   table.data--feeds td[data-label]::before { content: attr(data-label) ": "; font-weight: 650; }
+  /* Same phone layout for other wide tables that opt in. */
+  table.data--stack thead { display: none; }
+  table.data--stack, table.data--stack tbody, table.data--stack tr, table.data--stack td { display: block; }
+  table.data--stack { min-width: 0; }
+  table.data--stack tr { padding: 10px 0; border-bottom: 1px solid var(--line); }
+  table.data--stack tr:last-child { border-bottom: none; }
+  table.data--stack td { border-bottom: none; padding: 3px 14px; }
+  table.data--stack td[data-label]::before { content: attr(data-label) ": "; font-weight: 650; }
 }
 table.data .cell-muted { color: var(--muted); font-size: 12.5px; }
 

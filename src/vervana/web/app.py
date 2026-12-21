@@ -872,7 +872,7 @@ def _regions_for(signals) -> list[str]:
 def intelligence_index(request: Request):
     from vervana.intelligence.crops import forecast_horizon, load_profiles
     from vervana.models.intelligence import IntelligenceReportRecord
-    from vervana.supply.feeds import collect_feed_status, latest_awifs_readings
+    from vervana.supply.feeds import collect_feed_status, latest_greenness_readings
 
     profiles = load_profiles()
     horizons = [forecast_horizon(p) for p in profiles.values()]
@@ -921,7 +921,7 @@ def intelligence_index(request: Request):
                     "latest": info,
                 }
             )
-        readings = latest_awifs_readings(s)
+        readings = latest_greenness_readings(s)
 
     return TEMPLATES.TemplateResponse(
         request,

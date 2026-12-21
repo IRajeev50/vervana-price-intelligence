@@ -290,4 +290,5 @@ def test_feed_labels_are_short_and_keep_their_meaning():
     assert by_name["google-alu"] == "endpoint pending"
     assert by_name["imd-rainfall"] == "CSV import ready"
     assert by_name["bhoonidhi-ndvi"] == "not configured"
+    assert by_name["modis-ndvi"] == "configured"
     assert all(len(label) <= 20 for label in by_name.values()), by_name

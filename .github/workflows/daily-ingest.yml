@@ -49,3 +49,33 @@ jobs:
           # Rainfall is intentionally not automated: the endpoint needs an IMD CSV body
           # (the public bulletin is a PDF) and has no fetch path configured yet.
           exit $fail
+
+      # MODIS crop greenness (display only, never scored; no login). Weekly is enough:
+      # NASA publishes 8-day composites about a week late, and every ORNL request takes
+      # 7-32 s, so this asks for one zone at a time to keep each call well under curl's
+      # limit. Runs even when the Agmarknet step above failed. Repeats store nothing new.
+      - uses: actions/checkout@v4
+        if: always()
+      - name: Weekly MODIS crop greenness (one zone per call)
+        if: always()
+        env:
+          BASE: https://vervana-price-intelligence.onrender.com
+          API_KEY: ${{ secrets.VERVANA_ADMIN_API_KEY }}
+        run: |
+          set -u
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ] && [ "$(date -u +%u)" != "1" ]; then
+            echo "MODIS runs on Mondays (or a manual run) - skipped today"; exit 0
+          fi
+          fail=0
+          # No curl --retry: a retry while the server is still working could store a
+          # reading twice. A failed zone is simply tried again next week.
+          for zone in $(tail -n +2 data/config/supply_zones.csv | cut -d, -f1); do
+            echo "=== supply:modis-ndvi:$zone"
+            code=$(curl -sS --max-time 300 \
+              -o /tmp/resp.json -w '%{http_code}' \
+              -X POST -H "X-API-Key: $API_KEY" \
+              "$BASE/api/v1/admin/supply/modis-ndvi?zone=$zone") || code=000
+            echo "http=$code"; cat /tmp/resp.json 2>/dev/null; echo
+            [ "$code" = 200 ] || fail=1
+          done
+          exit $fail
