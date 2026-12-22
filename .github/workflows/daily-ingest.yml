@@ -10,7 +10,7 @@ name: daily-ingest
 
 on:
   schedule:
-    # 22:05 IST (16:35 UTC) daily - after the day's Agmarknet 2.0 mandi reports land.
+    # 22:05 IST (16:35 UTC) daily - after the day's Agmarknet mandi reports reach data.gov.in.
     - cron: "35 16 * * *"
   workflow_dispatch: {}
 

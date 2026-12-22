@@ -265,7 +265,7 @@ def admin_ingest_agmarknet(
     end_date: date | None = Query(default=None),
     _key: str = Depends(require_api_key),
 ):
-    """Trigger a live Agmarknet 2.0 ingest run.
+    """Trigger a live Agmarknet ingest run (data.gov.in OGD API).
 
     Deployed free-tier hosts have no shell, so this endpoint is how an operator (or a
     scheduler) kicks off a capture: it runs the same connector as

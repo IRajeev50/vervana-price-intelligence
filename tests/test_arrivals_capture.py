@@ -1,9 +1,9 @@
 """Arrivals capture change: store the metric-tonne arrivals Agmarknet co-reports.
 
 Offline. Proves the parse helper's honesty (blank/garbage -> None, genuine 0.0 kept), that
-the daily-report flatten carries arrivals, that ingest stores them in the new column (and a
+the data.gov.in flatten marks arrivals missing, that ingest stores them in the new column (and a
 missing figure stays NULL, never a guessed zero), that an unexpected arrivals unit drops the
-value but keeps the price row, and that the queryable accessors work.
+value is never invented, and that the queryable accessors work.
 """
 
 from __future__ import annotations
@@ -56,56 +56,33 @@ def test_map_fields_arrivals_is_optional():
     assert "arrivals" not in fields or fields.get("arrivals") in (None, "")
 
 
-# --- daily-report flatten carries arrivals ---------------------------------
+# --- data.gov.in flatten: no arrival quantities -> missing, never zero -----
 
-def _report_payload(arrivals=861.0, unit="Metric Tonnes"):
-    return {
-        "commodityGroups": [
+def test_flatten_datagov_rows_mark_arrivals_missing():
+    """Neither data.gov.in resource reports arrivals: the field is blank (NULL
+    downstream), even if a row carries an unrelated quantity-like key."""
+    from datetime import date
+
+    recs = AgmarknetConnector()._flatten_records(
+        [
             {
-                "commodities": [
-                    {
-                        "commodityName": "Onion",
-                        "markets": [
-                            {
-                                "marketCenter": "APMC Azadpur",
-                                "data": [
-                                    {
-                                        "arrivals": arrivals,
-                                        "unitOfArrivals": unit,
-                                        "variety": "Onion",
-                                        "minimumPrice": 2000.0,
-                                        "maximumPrice": 4500.0,
-                                        "modalPrice": 3281.0,
-                                        "unitOfPrice": "Rs./Quintal",
-                                    }
-                                ],
-                            }
-                        ],
-                    }
-                ],
+                "State": "NCT of Delhi",
+                "Market": "Azadpur",
+                "Commodity": "Onion",
+                "Arrival_Date": "13/09/2026",
+                "Min_Price": 2000,
+                "Max_Price": 4500,
+                "Modal_Price": 3281,
+                "Commodity_Code": "23",
             }
         ],
-    }
-
-
-def test_flatten_daily_report_carries_arrivals():
-    from datetime import date
-
-    recs = AgmarknetConnector()._flatten_daily_report(
-        _report_payload(), "NCT of Delhi", date(2026, 9, 13)
-    )
-    assert recs[0]["arrivals"] == "861.0"
-
-
-def test_flatten_drops_arrivals_on_unexpected_unit_but_keeps_row():
-    from datetime import date
-
-    recs = AgmarknetConnector()._flatten_daily_report(
-        _report_payload(arrivals=50.0, unit="Quintal"), "NCT of Delhi", date(2026, 9, 13)
+        "Delhi",
+        date(2026, 9, 13),
     )
     assert len(recs) == 1  # the price row survives
-    assert recs[0]["arrivals"] == ""  # arrivals dropped (wrong unit) -> NULL downstream
-    assert recs[0]["modal_price"] == "3281.0"
+    assert recs[0]["arrivals"] == ""
+    assert recs[0]["modal_price"] == "3281"
+    assert recs[0]["arrival_date"] == "2026-09-13"
 
 
 # --- ingest stores arrivals ------------------------------------------------
