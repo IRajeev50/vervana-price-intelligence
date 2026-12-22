@@ -61,13 +61,15 @@ class Settings(BaseSettings):
     panel_user: str | None = None
     panel_password: str | None = None
 
-    # --- Agmarknet 2.0 public API (api.agmarknet.gov.in) ---
-    # Keyless: the 2.0 report endpoints are public (browser-like headers required).
-    # The old data.gov.in resource went stale in Nov 2025, so the connector was
-    # repointed here. Each ingest run walks back `agmarknet_lookback_days` days
-    # (newest first) so a fresh deploy backfills a week, and transient failures are
-    # retried with bounded exponential backoff. Raise the timeout locally (in .env)
-    # only if captures keep timing out.
+    # --- Agmarknet mandi prices, via the data.gov.in OGD API ---
+    # Agmarknet 2.0's own report endpoints went behind a captcha on 2026-10-09, so
+    # the connector reads Agmarknet's data from data.gov.in, which needs a free API
+    # key. Without one the connector fails loudly rather than ingesting nothing.
+    # Each ingest run walks back `agmarknet_lookback_days` days (newest first) so a
+    # fresh deploy backfills a week, and transient failures are retried with bounded
+    # exponential backoff. Raise the timeout locally (in .env) only if captures keep
+    # timing out.
+    data_gov_in_api_key: str = ""
     agmarknet_timeout_seconds: float = 120.0
     agmarknet_max_retries: int = 4
     agmarknet_backoff_base_seconds: float = 2.0

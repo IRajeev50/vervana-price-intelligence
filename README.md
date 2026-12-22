@@ -84,15 +84,16 @@ it was made), **Review** (approve alias matches), **Ingest** (capture history).
 The UI runs on the design system in [`docs/UI.md`](docs/UI.md) (M10).
 
 To fill it with live national data, the daily capture runs automatically (see
-`docs/RUNBOOK.md`), or do it once by hand. The Agmarknet 2.0 public API
-(`api.agmarknet.gov.in`) is **keyless** — no `.env` entry is required:
+`docs/RUNBOOK.md`), or do it once by hand. Agmarknet's prices are read from the
+data.gov.in OGD API (Agmarknet 2.0's own endpoint is captcha-gated), which needs a
+free key in `.env` as `VERVANA_DATA_GOV_IN_API_KEY`:
 
 ```bash
-uv run vervana ingest agmarknet --state Delhi --max-records 100   # keyless live pull + ingest
+uv run vervana ingest agmarknet --state Delhi --max-records 100   # live pull + ingest
 uv run vervana ingest history   # every run shows here, including failures
 ```
 
-`scripts/daily_capture.sh` wraps the same keyless call (`vervana ingest agmarknet
+`scripts/daily_capture.sh` wraps the same call (`vervana ingest agmarknet
 --state Delhi`) with a schema upgrade, a registry seed, and a wait-for-network
 guard, so GitHub Actions / launchd can run it unattended.
 
@@ -134,7 +135,7 @@ derived rollup, preferring the official annual "Total" row and never adding Tota
 seasonal rows together. DES publishes coconut in nuts, not tonnes - coconut is
 labelled "nuts" and never enters tonne totals.
 
-The Agmarknet 2.0 API (`api.agmarknet.gov.in`) can be slow (a report can take over a
+The data.gov.in API can be slow and often answers 502 (a page can take over a
 minute), so the connector uses a 120s timeout and retries slow/failed responses a few
 times before giving up. A failed capture saves nothing but is recorded in `ingest
 history`; just rerun the same command — re-ingesting the same rows is safe (duplicates

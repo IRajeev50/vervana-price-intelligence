@@ -116,7 +116,7 @@ def test_canonical_quintal_to_kg(seeded: Session):
     assert o.price_point_paise == 135000  # 1350 rupees/quintal in paise
     assert o.canonical_price_paise_per_kg == 1350  # /100 kg = 13.50 rupees/kg
     assert o.source_url == SOURCE_URL
-    assert SOURCE_URL.startswith("https://api.agmarknet.gov.in/v1/")
+    assert SOURCE_URL.startswith("https://www.data.gov.in/resource/")
     assert "Potato" in o.raw_quote
 
 
@@ -155,221 +155,280 @@ def test_connector_disabled_via_config(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Network resilience: the Agmarknet 2.0 API can be slow, so timeouts/transport
-# errors are retried within a bounded budget instead of killing the run.
-# Every fetch makes one filters call (state lookup) plus one report call per day.
+# Network: data.gov.in OGD API, exercised through httpx.MockTransport (offline).
+# Today (IST) comes from the current-day resource; earlier days from the history
+# resource, one Arrival_Date filter per request. The API key rides as a query param,
+# so no error message may contain it.
 # ---------------------------------------------------------------------------
 
-
-class _StubResponse:
-    def __init__(self, status_code=200, payload=None, body_raises=False):
-        self.status_code = status_code
-        self._payload = payload if payload is not None else {"data": {}}
-        self._body_raises = body_raises
-
-    def json(self):
-        if self._body_raises:
-            raise ValueError("not json")
-        return self._payload
-
-    def raise_for_status(self):
-        import httpx
-
-        raise httpx.HTTPStatusError(f"status {self.status_code}", request=None, response=None)
-
-
-class _FlakyClient:
-    """Stands in for httpx.Client: plays a scripted list of outcomes per GET."""
-
-    def __init__(self, outcomes):
-        self._outcomes = list(outcomes)
-        self.calls = 0
-
-    def __call__(self, *args, **kwargs):
-        return self
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def get(self, url, params=None):
-        self.calls += 1
-        outcome = self._outcomes.pop(0)
-        if isinstance(outcome, Exception):
-            raise outcome
-        return outcome
-
-
-def _filters_payload():
-    return {"data": {"state_data": [{"state_id": 25, "state_name": "NCT of Delhi"}]}}
-
-
-def _report_payload():
-    return {
-        "success": True,
-        "commodityGroups": [
-            {
-                "CommodityGroup": "Vegetables",
-                "commodities": [
-                    {
-                        "commodityName": "Onion",
-                        "markets": [
-                            {
-                                "marketCenter": "APMC Azadpur",
-                                "total_arrivals": 861.0,
-                                "data": [
-                                    {
-                                        "arrivals": 861.0,
-                                        "unitOfArrivals": "Metric Tonnes",
-                                        "variety": "Onion",
-                                        "minimumPrice": 2000.0,
-                                        "maximumPrice": 4500.0,
-                                        "modalPrice": 3281.0,
-                                        "unitOfPrice": "Rs./Quintal",
-                                    }
-                                ],
-                            }
-                        ],
-                    }
-                ],
-            }
-        ],
-    }
+_KEY = "test-key-not-real-0123456789"
+_TODAY = date(2026, 12, 22)
 
 
 def _settings(**overrides):
     from vervana.config import Settings
 
     overrides.setdefault("agmarknet_lookback_days", 1)
+    overrides.setdefault("data_gov_in_api_key", _KEY)
     return Settings(_env_file=None, **overrides)
 
 
-_TODAY = date(2026, 9, 13)
+def _current_row(**over):
+    row = {
+        "state": "Maharashtra",
+        "district": "Nashik",
+        "market": "Lasalgaon",
+        "commodity": "Onion",
+        "variety": "Red",
+        "grade": "FAQ",
+        "arrival_date": "22/12/2026",
+        "min_price": "1200",
+        "max_price": "2400",
+        "modal_price": "1900",
+    }
+    row.update(over)
+    return row
+
+
+def _history_row(**over):
+    row = {
+        "State": "Maharashtra",
+        "District": "Nashik",
+        "Market": "Lasalgaon",
+        "Commodity": "Onion",
+        "Commodity_Code": "23",
+        "Variety": "Red",
+        "Grade": "FAQ",
+        "Arrival_Date": "21/12/2026",
+        "Min_Price": 1100,
+        "Max_Price": 2300,
+        "Modal_Price": 1800,
+    }
+    row.update(over)
+    return row
+
+
+def _page(rows, total=None):
+    return {"records": rows, "total": len(rows) if total is None else total}
+
+
+class _Transport:
+    """Scripted MockTransport: each handler call pops the next outcome."""
+
+    def __init__(self, outcomes):
+        import httpx
+
+        self.outcomes = list(outcomes)
+        self.requests: list = []
+        self.transport = httpx.MockTransport(self._handle)
+
+    def _handle(self, request):
+        import httpx
+
+        self.requests.append(request)
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        status, body = outcome
+        if isinstance(body, str):
+            return httpx.Response(status, text=body)
+        return httpx.Response(status, json=body)
+
+
+def _install(monkeypatch, outcomes) -> _Transport:
+    import httpx
+
+    from vervana.connectors import agmarknet as mod
+
+    scripted = _Transport(outcomes)
+    real_client = httpx.Client
+
+    def factory(*args, **kwargs):
+        kwargs["transport"] = scripted.transport
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(mod.httpx, "Client", factory)
+    return scripted
+
+
+def _fetch(**kw):
+    kw.setdefault("settings", _settings())
+    kw.setdefault("sleep", lambda s: None)
+    kw.setdefault("today", _TODAY)
+    kw.setdefault("filters", {"State": "Maharashtra"})
+    return AgmarknetConnector().fetch_raw(**kw)
+
+
+def test_fetch_today_uses_current_resource_and_keeps_record_shape(monkeypatch):
+    from vervana.connectors.agmarknet import CURRENT_RESOURCE_ID
+
+    t = _install(monkeypatch, [(200, _page([_current_row()]))])
+    records = _fetch()
+    req = t.requests[0]
+    assert req.url.path == f"/resource/{CURRENT_RESOURCE_ID}"
+    assert req.url.params["filters[state.keyword]"] == "Maharashtra"
+    assert req.url.params["api-key"] == _KEY
+    assert req.url.params["format"] == "json"
+    assert records == [
+        {
+            "state": "Maharashtra",
+            "district": "Nashik",
+            "market": "Lasalgaon",
+            "commodity": "Onion",
+            "variety": "Red",
+            "grade": "FAQ",
+            "arrival_date": "2026-12-22",
+            "min_price": "1200",
+            "max_price": "2400",
+            "modal_price": "1900",
+            "arrivals": "",  # neither resource reports quantities: missing, not zero
+        }
+    ]
+
+
+def test_fetch_lookback_uses_history_resource_per_day(monkeypatch):
+    from vervana.connectors.agmarknet import CURRENT_RESOURCE_ID, HISTORY_RESOURCE_ID
+
+    t = _install(
+        monkeypatch,
+        [
+            (200, _page([_current_row()])),
+            (200, _page([_history_row()])),
+            (200, _page([_history_row(Arrival_Date="20/12/2026", Modal_Price=1700)])),
+        ],
+    )
+    records = _fetch(settings=_settings(agmarknet_lookback_days=3))
+    paths = [r.url.path for r in t.requests]
+    assert paths == [
+        f"/resource/{CURRENT_RESOURCE_ID}",
+        f"/resource/{HISTORY_RESOURCE_ID}",
+        f"/resource/{HISTORY_RESOURCE_ID}",
+    ]
+    assert [r.url.params.get("filters[Arrival_Date]") for r in t.requests[1:]] == [
+        "21/12/2026",
+        "20/12/2026",
+    ]
+    assert t.requests[1].url.params["filters[State.keyword]"] == "Maharashtra"
+    assert [r["arrival_date"] for r in records] == ["2026-12-22", "2026-12-21", "2026-12-20"]
+    # Capitalised history fields land in the same canonical shape, numbers as strings.
+    assert records[1]["market"] == "Lasalgaon"
+    assert records[1]["modal_price"] == "1800"
+    assert records[2]["modal_price"] == "1700"
+
+
+def test_fetch_backfill_range_uses_history_only(monkeypatch):
+    from vervana.connectors.agmarknet import HISTORY_RESOURCE_ID
+
+    t = _install(monkeypatch, [(200, _page([_history_row()])), (200, _page([]))])
+    _fetch(start_date=date(2026, 12, 20), end_date=date(2026, 12, 21))
+    assert {r.url.path for r in t.requests} == {f"/resource/{HISTORY_RESOURCE_ID}"}
+
+
+def test_fetch_paginates_until_short_page(monkeypatch):
+    from vervana.connectors import agmarknet as mod
+
+    monkeypatch.setattr(mod, "PAGE_SIZE", 2)
+    t = _install(
+        monkeypatch,
+        [
+            (200, _page([_current_row(), _current_row(market="Pimpalgaon")], total=3)),
+            (200, _page([_current_row(market="Nashik")], total=3)),
+        ],
+    )
+    records = _fetch()
+    assert [r.url.params["offset"] for r in t.requests] == ["0", "2"]
+    assert len(records) == 3
+
+
+def test_fetch_stops_at_max_records(monkeypatch):
+    _install(monkeypatch, [(200, _page([_current_row(), _current_row(market="Nashik")]))])
+    assert len(_fetch(max_records=1)) == 1
+
+
+def test_fetch_empty_answer_is_no_data_not_error(monkeypatch):
+    _install(monkeypatch, [(200, _page([])), (200, {"records": None, "total": 0})])
+    assert _fetch(settings=_settings(agmarknet_lookback_days=2)) == []
+
+
+def test_fetch_missing_key_fails_loudly_without_network(monkeypatch):
+    from vervana.connectors.agmarknet import SourceAccessError
+
+    t = _install(monkeypatch, [])
+    with pytest.raises(SourceAccessError, match="VERVANA_DATA_GOV_IN_API_KEY"):
+        _fetch(settings=_settings(data_gov_in_api_key=""))
+    assert t.requests == []
+
+
+def test_fetch_403_key_not_authorised_raises_access_error_without_key(monkeypatch):
+    from vervana.connectors.agmarknet import FetchError, SourceAccessError
+
+    t = _install(monkeypatch, [(403, {"error": "Key not authorised"})] * 4)
+    with pytest.raises(SourceAccessError) as excinfo:
+        _fetch()
+    assert isinstance(excinfo.value, FetchError)
+    msg = str(excinfo.value)
+    assert "Key not authorised" in msg
+    assert "VERVANA_DATA_GOV_IN_API_KEY" in msg
+    assert _KEY not in msg
+    assert len(t.requests) == 1  # a refused key is not retried
+
+
+def test_fetch_other_4xx_fails_immediately_without_key_in_message(monkeypatch):
+    from vervana.connectors.agmarknet import FetchError
+
+    t = _install(monkeypatch, [(400, {"message": "bad filter"})] * 4)
+    with pytest.raises(FetchError) as excinfo:
+        _fetch()
+    assert "bad filter" in str(excinfo.value)
+    assert _KEY not in str(excinfo.value)
+    assert len(t.requests) == 1
+
+
+def test_fetch_retries_5xx_then_succeeds(monkeypatch):
+    t = _install(monkeypatch, [(502, "Bad Gateway"), (200, _page([_current_row()]))])
+    sleeps: list[float] = []
+    records = _fetch(sleep=sleeps.append)
+    assert len(records) == 1
+    assert len(t.requests) == 2
+    assert sleeps == [2.0]  # backoff_base * 2**0, from settings default
 
 
 def test_fetch_retries_read_timeout_then_succeeds(monkeypatch):
     import httpx
 
-    from vervana.connectors import agmarknet as mod
-
-    client = _FlakyClient(
-        [
-            httpx.ReadTimeout("slow server"),
-            _StubResponse(200, _filters_payload()),
-            _StubResponse(200, _report_payload()),
-        ]
+    t = _install(
+        monkeypatch, [httpx.ReadTimeout("slow server"), (200, _page([_current_row()]))]
     )
-    monkeypatch.setattr(mod.httpx, "Client", client)
-    sleeps: list[float] = []
-    records = AgmarknetConnector().fetch_raw(settings=_settings(), sleep=sleeps.append, today=_TODAY)
-    assert client.calls == 3  # one timed-out filters attempt, filters, then the report
-    assert sleeps == [2.0]  # backoff_base * 2**0, from settings default
-    assert records == [
-        {
-            "state": "NCT of Delhi",
-            "district": "",
-            "market": "Azadpur",  # "APMC Azadpur" translated to the registry alias
-            "commodity": "Onion",
-            "variety": "Onion",
-            "grade": "",
-            "arrival_date": "2026-09-13",
-            "min_price": "2000.0",
-            "max_price": "4500.0",
-            "modal_price": "3281.0",
-            "arrivals": "861.0",  # arrivals capture change: co-reported metric tonnes
-        }
-    ]
+    assert len(_fetch()) == 1
+    assert len(t.requests) == 2
+
+
+def test_fetch_retries_non_json_200(monkeypatch):
+    t = _install(monkeypatch, [(200, "<html>WAF</html>"), (200, _page([_current_row()]))])
+    assert len(_fetch()) == 1
+    assert len(t.requests) == 2
 
 
 def test_fetch_exhausts_retries_with_clear_error(monkeypatch):
     import httpx
 
-    from vervana.connectors import agmarknet as mod
     from vervana.connectors.agmarknet import FetchError
 
-    client = _FlakyClient([httpx.ReadTimeout("slow server")] * 4)
-    monkeypatch.setattr(mod.httpx, "Client", client)
+    t = _install(monkeypatch, [httpx.ReadTimeout("slow server")] * 4)
     sleeps: list[float] = []
     with pytest.raises(FetchError) as excinfo:
-        AgmarknetConnector().fetch_raw(settings=_settings(), sleep=sleeps.append, today=_TODAY)
+        _fetch(sleep=sleeps.append)
     msg = str(excinfo.value)
     assert "VERVANA_AGMARKNET_TIMEOUT_SECONDS" in msg
     assert "ReadTimeout" in msg
-    assert client.calls == 4  # default VERVANA_AGMARKNET_MAX_RETRIES
+    assert _KEY not in msg
+    assert len(t.requests) == 4  # default VERVANA_AGMARKNET_MAX_RETRIES
     assert sleeps == [2.0, 4.0, 8.0, 16.0]  # capped exponential backoff
 
 
-def test_fetch_retries_non_json_200(monkeypatch):
-    from vervana.connectors import agmarknet as mod
-
-    client = _FlakyClient(
-        [
-            _StubResponse(200, body_raises=True),  # WAF HTML page with a 200
-            _StubResponse(200, _filters_payload()),
-            _StubResponse(200, _report_payload()),
-        ]
-    )
-    monkeypatch.setattr(mod.httpx, "Client", client)
-    records = AgmarknetConnector().fetch_raw(settings=_settings(), sleep=lambda s: None, today=_TODAY)
-    assert len(records) == 1
-    assert client.calls == 3
-
-
-def test_fetch_4xx_fails_immediately_without_retry(monkeypatch):
-    from vervana.connectors import agmarknet as mod
-
-    client = _FlakyClient([_StubResponse(403)] * 4)
-    monkeypatch.setattr(mod.httpx, "Client", client)
-    import httpx
-
-    with pytest.raises(httpx.HTTPStatusError):
-        AgmarknetConnector().fetch_raw(settings=_settings(), sleep=lambda s: None, today=_TODAY)
-    assert client.calls == 1  # 4xx is not retried
-
-
-def test_fetch_unknown_state_fails_loudly(monkeypatch):
-    from vervana.connectors import agmarknet as mod
-    from vervana.connectors.agmarknet import FetchError
-
-    client = _FlakyClient(
-        [_StubResponse(200, {"data": {"state_data": [{"state_id": 1, "state_name": "Goa"}]}})]
-    )
-    monkeypatch.setattr(mod.httpx, "Client", client)
-    with pytest.raises(FetchError, match="could not resolve state"):
-        AgmarknetConnector().fetch_raw(settings=_settings(), sleep=lambda s: None, today=_TODAY)
-    assert client.calls == 1  # a bad state name is not retried
-
-
-def test_fetch_404_day_is_skipped_not_fatal(monkeypatch):
-    from vervana.connectors import agmarknet as mod
-
-    client = _FlakyClient(
-        [
-            _StubResponse(200, _filters_payload()),
-            _StubResponse(404),  # nothing reported on the 13th
-            _StubResponse(200, _report_payload()),  # the 12th has data
-        ]
-    )
-    monkeypatch.setattr(mod.httpx, "Client", client)
-    records = AgmarknetConnector().fetch_raw(
-        settings=_settings(agmarknet_lookback_days=2), sleep=lambda s: None, today=_TODAY
-    )
-    assert client.calls == 3
-    assert [r["arrival_date"] for r in records] == ["2026-09-12"]
-
-
-def test_fetch_translates_agmarknet2_display_names(monkeypatch):
-    from vervana.connectors import agmarknet as mod
-
-    payload = _report_payload()
-    payload["commodityGroups"][0]["commodities"][0]["commodityName"] = "Ginger(Green)"
-    client = _FlakyClient([_StubResponse(200, _filters_payload()), _StubResponse(200, payload)])
-    monkeypatch.setattr(mod.httpx, "Client", client)
-    records = AgmarknetConnector().fetch_raw(settings=_settings(), sleep=lambda s: None, today=_TODAY)
-    assert records[0]["commodity"] == "Ginger"  # registry seed name, not the 2.0 display name
-    assert records[0]["market"] == "Azadpur"
+def test_fetch_translates_display_names_to_registry_aliases(monkeypatch):
+    _install(monkeypatch, [(200, _page([_current_row(commodity="Ginger(Green)")]))])
+    assert _fetch()[0]["commodity"] == "Ginger"
 
 
 def test_network_budget_comes_from_settings(monkeypatch):
@@ -391,3 +450,14 @@ def test_record_failure_persists_failed_run(session: Session):
     assert "boom" in run.error
     failed = session.scalars(select(IngestRun).where(IngestRun.status == "failed")).all()
     assert len(failed) == 1
+
+
+def test_logging_keeps_httpx_request_urls_out_of_logs():
+    """httpx logs request URLs (with the data.gov.in api-key) at INFO."""
+    import logging
+
+    from vervana.logging import configure_logging
+
+    configure_logging("INFO")
+    assert logging.getLogger("httpx").getEffectiveLevel() >= logging.WARNING
+    assert logging.getLogger("httpcore").getEffectiveLevel() >= logging.WARNING

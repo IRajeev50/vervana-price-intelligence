@@ -1,37 +1,37 @@
-"""Agmarknet connector via the official Agmarknet 2.0 public API (api.agmarknet.gov.in).
+"""Agmarknet mandi prices via the data.gov.in Open Government Data (OGD) API.
 
-History: this connector used the data.gov.in Agmarknet resource
-(9ef84268-d588-465a-a308-a864a43d0070). That resource went stale in November 2025 —
-its latest record is 04/11/2025 — which is why live imports kept returning empty.
-The working source is the Agmarknet 2.0 backend behind https://agmarknet.gov.in/home:
-public, keyless JSON endpoints, verified against live data (Sept 2026). The portal's
-full report endpoint (/daily-price-arrival/report) is captcha-gated, so we use the
-per-state daily report instead:
+History:
+  * Until Sept 2026 this connector read the data.gov.in Agmarknet resource, then moved
+    to Agmarknet 2.0's own keyless report endpoint (api.agmarknet.gov.in).
+  * From 2026-10-09 that endpoint answers every request with 400
+    TOKEN_OR_CAPTCHA_REQUIRED (the portal now sends a solved captcha or a guest-login
+    token), so unattended ingest could not use it. The captcha is not worked around.
+  * The connector now reads Agmarknet's data back from data.gov.in, which needs a free
+    API key (VERVANA_DATA_GOV_IN_API_KEY):
 
-    GET /v1/daily-price-arrival/filters                          (lookup tables)
-    GET /v1/prices-and-arrivals/commodity-market/daily-report-state
-        ?date=YYYY-MM-DD&state=<state_id>&includeExcel=false
+    GET https://api.data.gov.in/resource/9ef84268-d588-465a-a308-a864a43d0070
+        ?api-key=...&format=json&limit=..&offset=..&filters[state.keyword]=<State>
+        "Current Daily Price of Various Commodities from Various Markets (Mandi)":
+        holds only the current day; lowercase fields.
+    GET https://api.data.gov.in/resource/35985678-0d79-46b4-9ed6-6f13308a1d24
+        ?...&filters[State.keyword]=<State>&filters[Arrival_Date]=DD/MM/YYYY
+        "Variety-wise Daily Market Prices Data of Commodity": history, one day per
+        query; capitalised fields. Used for every day of the lookback before today.
 
-One call returns every commodity x market x variety reported in the state that day,
-with min/max/modal prices in Rs/quintal and arrivals in metric tonnes.
-
-Agmarknet's daily report gives each market's daily min/max/modal price per commodity —
-a daily *summary* of executed trades, so rows are `executed_summary` / `daily_summary`.
-Prices are Rs per quintal (100 kg); quintal->kg is a defined conversion (seeded), so
-these rows get a real canonical Rs/kg.
+Both carry min/max/modal prices in Rs/quintal but no arrival quantities, so arrivals
+stay missing (NULL), never a guessed zero. Agmarknet's daily report is a daily
+*summary* of executed trades, so rows are `executed_summary` / `daily_summary`.
 
 Robustness the spec calls for:
-  * No API key — the 2.0 report endpoints are public, but they expect browser-like
-    Origin/Referer/User-Agent headers, without which the edge answers 403.
-  * Bounded retries with exponential backoff, 429 that pauses rather than hot-retries,
-    404 treated as "nothing reported that day" (not an error), other 4xx raised loudly.
+  * The API key travels as a query parameter, so it is never put in an error message,
+    log line or stored record: errors name the resource, not the request URL.
+  * Bounded retries with exponential backoff for timeouts, 429 and 5xx (data.gov.in
+    answers 502 and times out often). 403 "Key not authorised" is raised at once as
+    SourceAccessError. An empty answer for a day means nothing reported that day.
   * Each run walks back VERVANA_AGMARKNET_LOOKBACK_DAYS days (newest first) so a fresh
-    deploy backfills a week instead of a single day. Exact re-ingestion of an
-    already-stored row is skipped as a duplicate, so a recurring daily capture over
-    the lookback window never double-counts.
+    deploy backfills a week. Exact re-ingestion of an already-stored row is skipped as a
+    duplicate, so a recurring daily capture over the lookback window never double-counts.
   * Raw payload stored before parsing.
-  * Field names are NOT standardised across sources, so mapping is case-insensitive
-    over candidate names and FAILS LOUDLY on a missing required field.
   * Missing/zero prices rejected with a reason; market/commodity resolved only via
     VERIFIED registry aliases — unresolved rows are rejected (recorded), never guessed.
 """
@@ -62,29 +62,19 @@ from vervana.time import IST, now_utc
 
 log = get_logger("vervana.connectors.agmarknet")
 
-API_BASE_URL = "https://api.agmarknet.gov.in/v1"
-PORTAL_URL = "https://agmarknet.gov.in"
-FILTERS_URL = f"{API_BASE_URL}/daily-price-arrival/filters"
-DAILY_STATE_REPORT_URL = f"{API_BASE_URL}/prices-and-arrivals/commodity-market/daily-report-state"
-# Recorded on each row as provenance.
-SOURCE_URL = DAILY_STATE_REPORT_URL
+DATA_GOV_API_BASE = "https://api.data.gov.in/resource"
+CURRENT_RESOURCE_ID = "9ef84268-d588-465a-a308-a864a43d0070"
+HISTORY_RESOURCE_ID = "35985678-0d79-46b4-9ed6-6f13308a1d24"
+CURRENT_URL = f"{DATA_GOV_API_BASE}/{CURRENT_RESOURCE_ID}"
+HISTORY_URL = f"{DATA_GOV_API_BASE}/{HISTORY_RESOURCE_ID}"
+# Recorded on each row as provenance (the dataset page, never a keyed request URL).
+SOURCE_URL = "https://www.data.gov.in/resource/variety-wise-daily-market-prices-data-commodity"
 
 DEFAULT_MAX_RECORDS = 1000  # default flattened-record cap per ingest run
-PRICE_UNIT_EXPECTED = "Rs./Quintal"
-ARRIVALS_UNIT_EXPECTED = "Metric Tonnes"
+PAGE_SIZE = 1000  # records per data.gov.in request
+MAX_PAGES_PER_DAY = 50  # hard stop for a runaway offset loop
+_HEADERS = {"Accept": "application/json"}
 
-# The 2.0 endpoints expect the portal's browser headers; without them the edge
-# answers 403 even though no login or captcha is involved.
-_HEADERS = {
-    "Accept": "application/json",
-    "Origin": PORTAL_URL,
-    "Referer": f"{PORTAL_URL}/",
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/149.0.0.0 Safari/537.36"
-    ),
-}
 
 # Agmarknet 2.0 display names -> the registry's verified alias text. Only mappings
 # verified against the live API live here; anything unmapped passes through
@@ -183,6 +173,14 @@ class FetchError(RuntimeError):
     """
 
 
+class SourceAccessError(FetchError):
+    """Raised when the source refuses access: no API key set, or the key is rejected.
+
+    Not retried and not treated as "no data that day": the same request fails the same
+    way every time, and the fix is a configuration or access change, not a retry.
+    """
+
+
 def _lower_keys(record: dict) -> dict:
     return {str(k).strip().lower(): v for k, v in record.items()}
 
@@ -248,6 +246,26 @@ def _translate(name: Any, mapping: dict[str, str]) -> str:
     return mapping.get(text.lower(), text)
 
 
+def _int_or_none(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _error_text(resp) -> str:
+    """A short, key-free description of an error response body."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return "non-JSON body"
+    if isinstance(body, dict):
+        for k in ("error", "message", "detail"):
+            if body.get(k):
+                return str(body[k])[:200]
+    return "no error message"
+
+
 def _num_str(value: Any) -> str:
     return "" if value is None else str(value)
 
@@ -274,18 +292,24 @@ class AgmarknetConnector(Connector):
         end_date: date | None = None,
         request_delay_seconds: float = 0.5,
     ) -> list[dict]:
-        """Fetch a date range of one state's daily reports, newest first.
+        """Fetch a date range of one state's mandi prices from data.gov.in, newest first.
 
-        By default this fetches the configured LOOKBACK window ending today. Operators
+        By default this fetches the configured LOOKBACK window ending today (IST): today
+        from the current-day resource, earlier days from the history resource. Operators
         can instead pass both ``start_date`` and ``end_date`` for a bounded historical
-        backfill. A short delay between daily requests keeps month-sized backfills gentle
-        on Agmarknet and on small deployment instances.
+        backfill. A short delay between requests keeps backfills gentle on the API.
 
-        `filters["State"]` names the state (default Delhi). Records are flattened to
-        the canonical field shape that `ingest()` already understands (prices stay in
-        Rs/quintal; conversion happens downstream, unchanged).
+        `filters["State"]` names the state (default Delhi), as data.gov.in spells it.
+        Records come back in the canonical field shape that `ingest()` understands
+        (prices stay in Rs/quintal; conversion happens downstream, unchanged).
         """
         settings = settings or get_settings()
+        api_key = (settings.data_gov_in_api_key or "").strip()
+        if not api_key:
+            raise SourceAccessError(
+                "VERVANA_DATA_GOV_IN_API_KEY is not set: the Agmarknet connector reads "
+                "data.gov.in, which needs a free API key (register at data.gov.in)."
+            )
         retries = settings.agmarknet_max_retries if max_retries is None else max_retries
         backoff = settings.agmarknet_backoff_base_seconds if backoff_base is None else backoff_base
         timeout = settings.agmarknet_timeout_seconds if timeout_seconds is None else timeout_seconds
@@ -296,111 +320,96 @@ class AgmarknetConnector(Connector):
         if request_delay_seconds < 0:
             raise ValueError("request_delay_seconds cannot be negative")
         lookback = max(1, settings.agmarknet_lookback_days)
-        state_filter = (filters or {}).get("State") or (filters or {}).get("state") or "Delhi"
+        state = str((filters or {}).get("State") or (filters or {}).get("state") or "Delhi")
+        state = state.strip()
+        current_day = today or now_utc().astimezone(IST).date()
+        anchor = end_date or current_day
+        days_to_fetch = (
+            (end_date - start_date).days + 1
+            if start_date is not None and end_date is not None
+            else lookback
+        )
 
         records: list[dict] = []
+        requests_made = 0
         with httpx.Client(
             timeout=httpx.Timeout(timeout, connect=15.0), headers=_HEADERS
         ) as client:
-            state_id, state_label = self._resolve_state_id(
-                client, state_filter, retries, backoff, timeout, sleep
-            )
-            anchor = end_date or today or now_utc().astimezone(IST).date()
-            days_to_fetch = (
-                (end_date - start_date).days + 1
-                if start_date is not None and end_date is not None
-                else lookback
-            )
-            for offset in range(days_to_fetch):
-                day = anchor - timedelta(days=offset)
-                payload = self._get_json(
-                    client,
-                    DAILY_STATE_REPORT_URL,
-                    params={
-                        "date": day.isoformat(),
-                        "state": state_id,
-                        "includeExcel": "false",
-                    },
-                    retries=retries,
-                    backoff_base=backoff,
-                    timeout=timeout,
-                    sleep=sleep,
-                )
-                if payload is None:
-                    log.info("agmarknet_no_data_for_day", date=day.isoformat())
-                    continue
-                records.extend(self._flatten_daily_report(payload, state_label, day))
-                if len(records) >= max_records:
-                    records = records[:max_records]
-                    break
-                if request_delay_seconds and offset + 1 < days_to_fetch:
-                    sleep(request_delay_seconds)
+            for offset_days in range(days_to_fetch):
+                day = anchor - timedelta(days=offset_days)
+                if day == current_day:
+                    url = CURRENT_URL
+                    day_filters = {"filters[state.keyword]": state}
+                else:
+                    url = HISTORY_URL
+                    day_filters = {
+                        "filters[State.keyword]": state,
+                        "filters[Arrival_Date]": day.strftime("%d/%m/%Y"),
+                    }
+                day_rows = 0
+                for page in range(MAX_PAGES_PER_DAY):
+                    if requests_made and request_delay_seconds:
+                        sleep(request_delay_seconds)
+                    requests_made += 1
+                    payload = self._get_json(
+                        client,
+                        url,
+                        params={
+                            "api-key": api_key,
+                            "format": "json",
+                            "limit": str(PAGE_SIZE),
+                            "offset": str(page * PAGE_SIZE),
+                            **day_filters,
+                        },
+                        retries=retries,
+                        backoff_base=backoff,
+                        timeout=timeout,
+                        sleep=sleep,
+                    )
+                    rows = (payload or {}).get("records") or []
+                    records.extend(self._flatten_records(rows, state, day))
+                    day_rows += len(rows)
+                    if len(records) >= max_records:
+                        return records[:max_records]
+                    total = _int_or_none((payload or {}).get("total"))
+                    if len(rows) < PAGE_SIZE or (total is not None and day_rows >= total):
+                        break
+                if day_rows == 0:
+                    log.info("agmarknet_no_data_for_day", date=day.isoformat(), state=state)
         return records
 
-    def _resolve_state_id(
-        self, client, state_name: str, retries, backoff, timeout, sleep
-    ) -> tuple[str, str]:
-        """Resolve a state name (e.g. 'Delhi') to the 2.0 state id via the filters table."""
-        payload = self._get_json(
-            client, FILTERS_URL, params=None,
-            retries=retries, backoff_base=backoff, timeout=timeout, sleep=sleep,
-        )
-        states = ((payload or {}).get("data") or {}).get("state_data") or []
-        target = state_name.strip().lower()
-        exact = [s for s in states if str(s.get("state_name", "")).strip().lower() == target]
-        partial = [
-            s for s in states if target and target in str(s.get("state_name", "")).strip().lower()
-        ]
-        matches = exact or partial
-        if len(matches) != 1:
-            raise FetchError(
-                f"could not resolve state {state_name!r} to exactly one Agmarknet state "
-                f"(matches: {[s.get('state_name') for s in matches]})"
-            )
-        return str(matches[0]["state_id"]), str(matches[0]["state_name"])
+    def _flatten_records(self, rows: list[dict], state: str, day: date) -> list[dict]:
+        """data.gov.in rows (either resource's field case) -> canonical records.
 
-    def _flatten_daily_report(self, payload: dict, state_label: str, day: date) -> list[dict]:
-        """Flatten one day's state report into canonical records (prices as Rs/quintal)."""
+        The record's own arrival date wins over the requested day: the current-day
+        resource can still hold yesterday's rows early in the morning.
+        """
         records: list[dict] = []
-        for group in payload.get("commodityGroups") or []:
-            for comm in group.get("commodities") or []:
-                commodity = _translate(comm.get("commodityName"), COMMODITY_NAME_MAP)
-                for mkt in comm.get("markets") or []:
-                    market = _translate(mkt.get("marketCenter"), MARKET_NAME_MAP)
-                    for row in mkt.get("data") or []:
-                        unit = str(row.get("unitOfPrice") or "").strip()
-                        if unit and unit.lower() != PRICE_UNIT_EXPECTED.lower():
-                            log.warning(
-                                "agmarknet_unexpected_price_unit",
-                                unit=unit, commodity=commodity, market=market,
-                            )
-                            continue
-                        # Arrivals are co-reported in metric tonnes. Capture only when the
-                        # unit is as expected; an unexpected unit drops the arrivals value
-                        # (to NULL) but never the price row.
-                        a_unit = str(row.get("unitOfArrivals") or "").strip()
-                        arrivals = row.get("arrivals")
-                        if a_unit and a_unit.lower() != ARRIVALS_UNIT_EXPECTED.lower():
-                            log.warning(
-                                "agmarknet_unexpected_arrivals_unit",
-                                unit=a_unit, commodity=commodity, market=market,
-                            )
-                            arrivals = None
-                        records.append(
-                            {
-                                "state": state_label,
-                                "district": "",
-                                "market": market,
-                                "commodity": commodity,
-                                "variety": str(row.get("variety") or ""),
-                                "grade": "",
-                                "arrival_date": day.isoformat(),
-                                "min_price": _num_str(row.get("minimumPrice")),
-                                "max_price": _num_str(row.get("maximumPrice")),
-                                "modal_price": _num_str(row.get("modalPrice")),
-                                "arrivals": _num_str(arrivals),
-                            }
-                        )
+        for raw in rows:
+            if not isinstance(raw, dict):
+                continue
+            row = _lower_keys(raw)
+            arrival = str(row.get("arrival_date") or "").strip()
+            try:
+                arrival_iso = _parse_date(arrival).date().isoformat() if arrival else ""
+            except SchemaError:
+                arrival_iso = arrival  # left as-is; ingest() rejects it with a reason
+            records.append(
+                {
+                    "state": str(row.get("state") or state),
+                    "district": str(row.get("district") or ""),
+                    "market": _translate(row.get("market"), MARKET_NAME_MAP),
+                    "commodity": _translate(row.get("commodity"), COMMODITY_NAME_MAP),
+                    "variety": str(row.get("variety") or ""),
+                    "grade": str(row.get("grade") or ""),
+                    "arrival_date": arrival_iso or day.isoformat(),
+                    "min_price": _num_str(row.get("min_price")),
+                    "max_price": _num_str(row.get("max_price")),
+                    "modal_price": _num_str(row.get("modal_price")),
+                    # Neither data.gov.in resource reports arrival quantities.
+                    "arrivals": "",
+                }
+            )
         return records
 
     def _get_json(
@@ -409,10 +418,11 @@ class AgmarknetConnector(Connector):
         """GET one JSON document, retrying what is retryable within a bounded budget.
 
         Retryable: read/connect timeouts, other transport errors, 429, 5xx, and a 200
-        whose body is not JSON (a WAF/proxy error page). 404 means the source has no
-        report for that day — returns None, not an error. Other 4xx (a blocked or
-        malformed request) raise immediately: they fail identically on every retry.
+        whose body is not JSON (a WAF/proxy error page). 404 means nothing to return.
+        403 is a refused key (SourceAccessError). Other 4xx raise FetchError at once.
+        No message here contains the request URL or params: they carry the API key.
         """
+        resource = url.rsplit("/", 1)[-1]
         last_error: str | None = None
         for attempt in range(retries):
             wait = min(backoff_base * (2**attempt), 60.0)
@@ -424,7 +434,7 @@ class AgmarknetConnector(Connector):
                 sleep(wait)
                 continue
             except httpx.TransportError as exc:
-                last_error = f"{type(exc).__name__}: {exc}"
+                last_error = type(exc).__name__
                 log.warning("agmarknet_transport_error", attempt=attempt + 1, wait_s=wait)
                 sleep(wait)
                 continue
@@ -438,13 +448,20 @@ class AgmarknetConnector(Connector):
                     continue
             if resp.status_code == 404:
                 return None
+            if resp.status_code == 403:
+                raise SourceAccessError(
+                    f"data.gov.in refused resource {resource} with 403 "
+                    f"({_error_text(resp)}): check VERVANA_DATA_GOV_IN_API_KEY."
+                )
             if resp.status_code == 429:
                 # Pause rather than retry hot.
                 wait = backoff_base * (2 ** (attempt + 2))
+                last_error = "429 rate limited"
                 log.warning("agmarknet_rate_limited", attempt=attempt, wait_s=wait)
                 sleep(wait)
                 continue
             if 500 <= resp.status_code < 600:
+                last_error = f"HTTP {resp.status_code}"
                 log.warning(
                     "agmarknet_server_error",
                     status=resp.status_code,
@@ -453,10 +470,13 @@ class AgmarknetConnector(Connector):
                 )
                 sleep(wait)
                 continue
-            # Other 4xx: blocked/malformed request — do not retry, fail loudly.
-            resp.raise_for_status()
+            # Other 4xx: malformed request — do not retry, fail loudly (without the URL).
+            raise FetchError(
+                f"data.gov.in rejected resource {resource} with HTTP {resp.status_code} "
+                f"({_error_text(resp)})"
+            )
         raise FetchError(
-            f"Agmarknet 2.0 API did not answer after {retries} attempts "
+            f"data.gov.in did not answer resource {resource} after {retries} attempts "
             f"(last error: {last_error or 'unknown'}). The service can be slow; "
             f"retry in a few minutes, or raise the budget via "
             f"VERVANA_AGMARKNET_TIMEOUT_SECONDS (now {timeout:g}s) and "
